@@ -1,0 +1,10 @@
+deploy_webroot:
+  file.managed:
+    - name: "{{ pillar['web_root'] }}/index.html"
+    - contents: |
+        <html>
+          <body>
+            <h1>Pepper (.pps) - Entorno: {{ pillar['env'] }}</h1>
+            <p>Manifiesto declarativo puro y libre de corporativos.</p>
+          </body>
+        </html>
