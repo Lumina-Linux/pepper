@@ -1,0 +1,6 @@
+master_host: "127.0.0.1"
+master_port: 9090
+minion_id: "windows-dev-node"
+groups:
+  - "windows-nodes"
+  - "all-nodes"

@@ -1,10 +1,18 @@
-deploy_webroot:
-  file.managed:
-    - name: "{{ pillar['web_root'] }}/index.html"
-    - contents: |
-        <html>
-          <body>
-            <h1>Pepper (.pps) - Entorno: {{ pillar['env'] }}</h1>
-            <p>Manifiesto declarativo puro y libre de corporativos.</p>
-          </body>
-        </html>
+# Paso 1: Asegurar actualización del sistema
+pkg.uptodate: true
+
+# ---
+
+# Paso 2: Desplegar archivo de configuración
+file.managed: C:/tmp/pepper-multios-test.conf
+---
+# Configuración generada por Pepper para pruebas
+server_mode = {{ pillar.env }}
+worker_processes = {{ pillar.workers }}
+nodo_activo = {{ grains.hostname }}
+
+# ---
+
+# Paso 3: Asegurar que el servicio corra
+service.running: Spooler
+enable: true

@@ -11,7 +11,34 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
+
+type MasterConfig struct {
+	BindHost string `yaml:"bind_host"`
+	BindPort int    `yaml:"bind_port"`
+}
+
+type MinionConnection struct {
+	Conn     net.Conn
+	Hostname string
+	Groups   []string
+	Grains   map[string]string
+}
+
+type MasterServer struct {
+	config    MasterConfig
+	minions   map[string]*MinionConnection
+	mu        sync.Mutex
+	statesDir string
+}
+
+type AgentHandshake struct {
+	Hostname string            `json:"hostname"`
+	Groups   []string          `json:"groups"`
+	Grains   map[string]string `json:"grains"`
+}
 
 type Message struct {
 	JID     string            `json:"jid"`
@@ -22,80 +49,60 @@ type Message struct {
 }
 
 type Response struct {
-	JID      string `json:"jid"`
+	JID      string `json:"JID"`
 	Hostname string `json:"hostname"`
 	Output   string `json:"output"`
 	Success  bool   `json:"success"`
 }
 
-type AgentHandshake struct {
-	Hostname string            `json:"hostname"`
-	Groups   []string          `json:"groups"`
-	Grains   map[string]string `json:"grains"`
-}
+func main() {
+	configPathDefault := "pepper-master.yaml"
+	if _, err := os.Stat("/etc/pepper/pepper-master.yaml"); err == nil {
+		configPathDefault = "/etc/pepper/pepper-master.yaml"
+	}
 
-type MasterConfig struct {
-	Host      string
-	Port      int
-	StatesDir string
-}
+	configFlag := flag.String("config", configPathDefault, "Ruta al archivo de configuración YAML del Master")
+	flag.Parse()
 
-type Master struct {
-	config    MasterConfig
-	agents    map[string]net.Conn
-	grains    map[string]map[string]string
-	groups    map[string][]string
-	pillars   map[string]map[string]string
-	respChans map[string]map[string]chan Response
-	mu        sync.Mutex
-}
+	cfg := MasterConfig{
+		BindHost: "0.0.0.0",
+		BindPort: 9090,
+	}
 
-func NewMaster(cfg MasterConfig) *Master {
-	m := &Master{
+	if fileData, err := os.ReadFile(*configFlag); err == nil {
+		yaml.Unmarshal(fileData, &cfg)
+	}
+
+	server := &MasterServer{
 		config:    cfg,
-		agents:    make(map[string]net.Conn),
-		grains:    make(map[string]map[string]string),
-		groups:    make(map[string][]string),
-		pillars:   make(map[string]map[string]string),
-		respChans: make(map[string]map[string]chan Response),
+		minions:   make(map[string]*MinionConnection),
+		statesDir: "srv/states",
 	}
 
-	// Pillars de prueba para los nodos
-	m.pillars["macos-nodes"] = map[string]string{
-		"web_root": "/tmp/pepper-webroot",
-		"env":      "production-local",
-		"port":     "8080",
-	}
-
-	return m
-}
-
-func (m *Master) Start() error {
-	address := fmt.Sprintf("%s:%d", m.config.Host, m.config.Port)
-	listener, err := net.Listen("tcp", address)
+	addr := fmt.Sprintf("%s:%d", cfg.BindHost, cfg.BindPort)
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		fmt.Printf("[!] Error al iniciar el Master en %s: %v\n", addr, err)
+		return
 	}
 	defer listener.Close()
 
-	fmt.Printf("[*] Pepper Master (.pps Engine) escuchando en %s\n", address)
-	fmt.Printf("[*] Directorio raíz de estados (.pps): %s\n", m.config.StatesDir)
+	fmt.Printf("[*] Master de Pepper rugiendo en %s\n", addr)
 
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				continue
-			}
-			go m.handleAgent(conn)
+	// Iniciar la CLI en una goroutine independiente
+	go server.startCLI()
+
+	// Aceptar conexiones entrantes de los minions
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			continue
 		}
-	}()
-
-	m.cliLoop()
-	return nil
+		go server.handleMinion(conn)
+	}
 }
 
-func (m *Master) handleAgent(conn net.Conn) {
+func (m *MasterServer) handleMinion(conn net.Conn) {
 	defer conn.Close()
 
 	scanner := bufio.NewScanner(conn)
@@ -105,146 +112,42 @@ func (m *Master) handleAgent(conn net.Conn) {
 
 	var hs AgentHandshake
 	if err := json.Unmarshal(scanner.Bytes(), &hs); err != nil {
+		fmt.Printf("[!] Handshake inválido: %v\n", err)
 		return
 	}
 
 	hostname := hs.Hostname
+	if hostname == "" {
+		hostname = "unknown"
+	}
+
 	m.mu.Lock()
-	m.agents[hostname] = conn
-	m.grains[hostname] = hs.Grains
-	for _, g := range hs.Groups {
-		m.groups[g] = append(m.groups[g], hostname)
+	m.minions[hostname] = &MinionConnection{
+		Conn:     conn,
+		Hostname: hostname,
+		Groups:   hs.Groups,
+		Grains:   hs.Grains,
 	}
 	m.mu.Unlock()
 
-	fmt.Printf("\n[+] Minion conectado: %s\n> ", hostname)
+	fmt.Printf("\n[+] Minion conectado: [%s] (Grupos: %v)\n> ", hostname, hs.Groups)
 
+	// Mantener la conexión abierta escuchando respuestas o latidos
 	for scanner.Scan() {
-		var resp Response
-		if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
-			continue
-		}
-
-		m.mu.Lock()
-		if targetsMap, ok := m.respChans[resp.JID]; ok {
-			if ch, exists := targetsMap[hostname]; exists {
-				ch <- resp
-			}
-		}
-		m.mu.Unlock()
+		// Las respuestas asíncronas de los minions se pueden procesar aquí si es necesario
 	}
 
 	m.mu.Lock()
-	delete(m.agents, hostname)
-	delete(m.grains, hostname)
-	for g, members := range m.groups {
-		newMembers := []string{}
-		for _, member := range members {
-			if member != hostname {
-				newMembers = append(newMembers, member)
-			}
-		}
-		m.groups[g] = newMembers
-	}
+	delete(m.minions, hostname)
 	m.mu.Unlock()
-	fmt.Printf("\n[-] Minion desconectado: %s\n> ", hostname)
+	fmt.Printf("\n[-] Minion desconectado: [%s]\n> ", hostname)
 }
 
-func uniqueStrings(input []string) []string {
-	seen := make(map[string]bool)
-	var result []string
-	for _, val := range input {
-		if !seen[val] {
-			seen[val] = true
-			result = append(result, val)
-		}
-	}
-	return result
-}
-
-func (m *Master) getPillarsForTarget(hostname string) map[string]string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	result := make(map[string]string)
-	for group, members := range m.groups {
-		for _, member := range members {
-			if member == hostname {
-				if pMap, ok := m.pillars[group]; ok {
-					for k, v := range pMap {
-						result[k] = v
-					}
-				}
-			}
-		}
-	}
-	if pMap, ok := m.pillars[hostname]; ok {
-		for k, v := range pMap {
-			result[k] = v
-		}
-	}
-	return result
-}
-
-func (m *Master) resolveTargets(targetExpr string) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var matched []string
-	if targetExpr == "*" {
-		for h := range m.agents {
-			matched = append(matched, h)
-		}
-		return uniqueStrings(matched)
-	}
-	if members, ok := m.groups[targetExpr]; ok {
-		return uniqueStrings(members)
-	}
-	if strings.Contains(targetExpr, "=") {
-		parts := strings.SplitN(targetExpr, "=", 2)
-		key, val := parts[0], parts[1]
-		for h, gMap := range m.grains {
-			if gVal, exists := gMap[key]; exists && gVal == val {
-				matched = append(matched, h)
-			}
-		}
-		return uniqueStrings(matched)
-	}
-	if _, ok := m.agents[targetExpr]; ok {
-		return []string{targetExpr}
-	}
-	return nil
-}
-
-// loadAndInterpolatePPS carga el manifiesto usando explícitamente el directorio configurado
-func (m *Master) loadAndInterpolatePPS(stateName string, pillars map[string]string) (string, error) {
-	filePath := filepath.Join(m.config.StatesDir, stateName+".pps")
-	contentBytes, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", fmt.Errorf("no se encontró el manifiesto en '%s': %v", filePath, err)
-	}
-
-	content := string(contentBytes)
-	for k, v := range pillars {
-		placeholder := fmt.Sprintf("{{ pillar['%s'] }}", k)
-		content = strings.ReplaceAll(content, placeholder, v)
-	}
-
-	return content, nil
-}
-
-func (m *Master) cliLoop() {
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Println("Pepper .pps Master CLI activo. Comandos: ping <target>, apply <estado> <target>")
+func (m *MasterServer) startCLI() {
+	scanner := bufio.NewScanner(os.Stdin)
 	fmt.Print("> ")
-
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			break
-		}
-
-		line = strings.TrimSpace(line)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			fmt.Print("> ")
 			continue
@@ -253,155 +156,141 @@ func (m *Master) cliLoop() {
 		parts := strings.Fields(line)
 		cmd := parts[0]
 
-		var action, state, targetExpr string
-
 		switch cmd {
-		case "ping":
+		case "list":
+			m.mu.Lock()
+			fmt.Println("Minions conectados:")
+			for h, mc := range m.minions {
+				fmt.Printf("  - %s (Grupos: %v)\n", h, mc.Groups)
+			}
+			m.mu.Unlock()
+
+		case "get-grains":
 			if len(parts) < 2 {
-				fmt.Println("[!] Sintaxis: ping <target>")
+				fmt.Println("Uso: get-grains <minion_id | *>")
 				fmt.Print("> ")
 				continue
 			}
-			action = "ping"
-			targetExpr = parts[1]
+			target := parts[1]
+			m.mu.Lock()
+			targets := m.resolveTargets(target)
+			for _, t := range targets {
+				if mc, ok := m.minions[t]; ok {
+					fmt.Printf("\n--- GRAINS DE [%s] ---\n", t)
+					for k, v := range mc.Grains {
+						fmt.Printf("  %s: %s\n", k, v)
+					}
+					fmt.Println("------------------------")
+				} else {
+					fmt.Printf("[!] Minion no encontrado: %s\n", t)
+				}
+			}
+			m.mu.Unlock()
 
 		case "apply":
-			if len(parts) < 3 {
-				fmt.Println("[!] Sintaxis: apply <estado> <target>")
+			if len(parts) < 2 {
+				fmt.Println("Uso: apply <estado> <target>")
 				fmt.Print("> ")
 				continue
 			}
-			action = "apply"
-			state = parts[1]
-			targetExpr = parts[2]
+			stateName := parts[1]
+			target := "*"
+			if len(parts) >= 3 {
+				target = parts[2]
+			}
+
+			m.dispatchState(stateName, target)
+
+		case "exit", "quit":
+			fmt.Println("Saliendo del Master...")
+			os.Exit(0)
 
 		default:
-			fmt.Printf("[!] Comando desconocido '%s'\n> ", cmd)
-			continue
+			fmt.Printf("Comando desconocido: %s\n", cmd)
 		}
-
-		targets := m.resolveTargets(targetExpr)
-		if len(targets) == 0 {
-			fmt.Printf("[!] Ningún minion coincide con el selector '%s'\n> ", targetExpr)
-			continue
-		}
-
-		jid := fmt.Sprintf("jid-%d", time.Now().UnixNano())
-
-		m.mu.Lock()
-		m.respChans[jid] = make(map[string]chan Response)
-		for _, t := range targets {
-			m.respChans[jid][t] = make(chan Response, 1)
-		}
-		m.mu.Unlock()
-
-		var wg sync.WaitGroup
-		var muSync sync.Mutex
-		results := make(map[string]Response)
-
-		fmt.Printf("[*] Ejecutando Job [%s] (.pps) en %d nodo(s)...\n", jid, len(targets))
-
-		for _, target := range targets {
-			wg.Add(1)
-			go func(t string) {
-				defer wg.Done()
-
-				m.mu.Lock()
-				conn := m.agents[t]
-				m.mu.Unlock()
-
-				if conn == nil {
-					return
-				}
-
-				nodePillars := m.getPillarsForTarget(t)
-
-				var payload string
-				if action == "apply" {
-					pContent, err := m.loadAndInterpolatePPS(state, nodePillars)
-					if err != nil {
-						muSync.Lock()
-						results[t] = Response{JID: jid, Hostname: t, Output: err.Error(), Success: false}
-						muSync.Unlock()
-						return
-					}
-					payload = pContent
-				}
-
-				msg := Message{
-					JID:     jid,
-					Action:  action,
-					State:   state,
-					Payload: payload,
-					Pillars: nodePillars,
-				}
-
-				data, _ := json.Marshal(msg)
-				data = append(data, '\n')
-
-				m.mu.Lock()
-				ch := m.respChans[jid][t]
-				m.mu.Unlock()
-
-				_, err := conn.Write(data)
-				if err != nil {
-					return
-				}
-
-				select {
-				case resp := <-ch:
-					muSync.Lock()
-					results[t] = resp
-					muSync.Unlock()
-				case <-time.After(5 * time.Second):
-					muSync.Lock()
-					results[t] = Response{
-						JID:      jid,
-						Hostname: t,
-						Output:   "TIMEOUT: El minion no respondió a tiempo",
-						Success:  false,
-					}
-					muSync.Unlock()
-				}
-			}(target)
-		}
-
-		wg.Wait()
-
-		m.mu.Lock()
-		delete(m.respChans, jid)
-		m.mu.Unlock()
-
-		fmt.Printf("\n--- REPORTE DE EJECUCIÓN [%s] ---\n", jid)
-		for node, res := range results {
-			status := "EXITO"
-			if !res.Success {
-				status = "FALLO"
-			}
-			fmt.Printf(" [%s] %s -> %s\n", status, node, res.Output)
-		}
-		fmt.Println("----------------------------------------")
 		fmt.Print("> ")
 	}
 }
 
-func main() {
-	// Definimos las banderas de configuración por CLI
-	hostFlag := flag.String("host", "127.0.0.1", "Dirección IP de escucha del Master")
-	portFlag := flag.Int("port", 9090, "Puerto TCP de escucha del Master")
-	statesFlag := flag.String("states-dir", "srv/states", "Directorio raíz de los manifiestos .pps")
+func (m *MasterServer) resolveTargets(targetExpr string) []string {
+	var matched []string
+	for h, mc := range m.minions {
+		if targetExpr == "*" {
+			matched = append(matched, h)
+		} else if h == targetExpr {
+			matched = append(matched, h)
+		} else {
+			for _, g := range mc.Groups {
+				if g == targetExpr {
+					matched = append(matched, h)
+					break
+				}
+			}
+		}
+	}
+	return matched
+}
 
-	flag.Parse()
-
-	cfg := MasterConfig{
-		Host:      *hostFlag,
-		Port:      *portFlag,
-		StatesDir: *statesFlag,
+func (m *MasterServer) dispatchState(stateName string, targetExpr string) {
+	statePath := filepath.Join(m.statesDir, stateName+".pps")
+	payloadBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		fmt.Printf("[!] No se pudo leer el estado [%s] en %s: %v\n", stateName, statePath, err)
+		return
 	}
 
-	master := NewMaster(cfg)
-	if err := master.Start(); err != nil {
-		fmt.Printf("[!] Error fatal en el Master: %v\n", err)
-		os.Exit(1)
+	m.mu.Lock()
+	targets := m.resolveTargets(targetExpr)
+	if len(targets) == 0 {
+		fmt.Println("[!] No hay minions que coincidan con el objetivo.")
+		m.mu.Unlock()
+		return
 	}
+
+	jid := fmt.Sprintf("jid-%d", time.Now().UnixNano())
+	msg := Message{
+		JID:     jid,
+		Action:  "apply",
+		State:   stateName,
+		Payload: string(payloadBytes),
+		Pillars: map[string]string{
+			"env":     "production",
+			"workers": "4",
+		},
+	}
+
+	msgBytes, _ := json.Marshal(msg)
+	msgBytes = append(msgBytes, '\n')
+
+	fmt.Printf("\n--- REPORTE DE EJECUCIÓN [%s] ---\n", jid)
+	for _, t := range targets {
+		mc := m.minions[t]
+		_, err := mc.Conn.Write(msgBytes)
+		if err != nil {
+			fmt.Printf(" [FALLO] %s -> Error al enviar comando\n", t)
+			continue
+		}
+
+		// Leer la respuesta del minion con timeout implícito en el escáner o lectura
+		connReader := bufio.NewReader(mc.Conn)
+		respLine, err := connReader.ReadBytes('\n')
+		if err != nil {
+			fmt.Printf(" [FALLO] %s -> Sin respuesta del minion\n", t)
+			continue
+		}
+
+		var resp Response
+		if err := json.Unmarshal(respLine, &resp); err != nil {
+			fmt.Printf(" [FALLO] %s -> Respuesta corrupta\n", t)
+			continue
+		}
+
+		if resp.Success {
+			fmt.Printf(" [OK] %s -> Éxito\n%s\n", resp.Hostname, resp.Output)
+		} else {
+			fmt.Printf(" [FALLO] %s -> Falló\n%s\n", resp.Hostname, resp.Output)
+		}
+	}
+	fmt.Println("----------------------------------------")
+	m.mu.Unlock()
 }

@@ -3,14 +3,23 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
+
+type MinionConfig struct {
+	MasterHost string `yaml:"master_host"`
+	MasterPort int    `yaml:"master_port"`
+	ID         string `yaml:"id"`
+}
 
 type AgentHandshake struct {
 	Hostname string            `json:"hostname"`
@@ -33,222 +42,286 @@ type Response struct {
 	Success  bool   `json:"success"`
 }
 
-type Minion struct {
-	masterAddr string
-	hostname   string
+func collectGrains(hostname string) map[string]string {
+	grains := make(map[string]string)
+	if _, err := os.Stat("/etc/arch-release"); err == nil {
+		grains["os"] = "arch"
+	} else if _, err := os.Stat("/etc/debian_version"); err == nil {
+		grains["os"] = "debian"
+	} else if os.PathSeparator == '\\' {
+		grains["os"] = "windows"
+	} else {
+		grains["os"] = "linux"
+	}
+
+	grains["hostname"] = hostname
+	grains["arch"] = "amd64"
+	grains["pepper_agent"] = "v0.6-pps"
+	return grains
 }
 
-func NewMinion(masterAddr string) *Minion {
-	h, err := os.Hostname()
-	if err != nil {
-		h = "unknown-minion"
+func main() {
+	configPathDefault := "pepper-minion.yaml"
+	if _, err := os.Stat("/etc/pepper/pepper-minion.yaml"); err == nil {
+		configPathDefault = "/etc/pepper/pepper-minion.yaml"
 	}
-	return &Minion{
-		masterAddr: masterAddr,
-		hostname:   h,
-	}
-}
 
-func (m *Minion) Run() {
+	configFlag := flag.String("config", configPathDefault, "Ruta al archivo de configuración YAML del Minion")
+	flag.Parse()
+
+	cfg := MinionConfig{
+		MasterHost: "127.0.0.1",
+		MasterPort: 9090,
+		ID:         "windows-dev-node",
+	}
+
+	if fileData, err := os.ReadFile(*configFlag); err == nil {
+		yaml.Unmarshal(fileData, &cfg)
+	}
+
+	hostname := cfg.ID
+	if hostname == "" {
+		h, _ := os.Hostname()
+		if h != "" {
+			hostname = h
+		} else {
+			hostname = "unknown-minion"
+		}
+	}
+
+	serverAddr := fmt.Sprintf("%s:%d", cfg.MasterHost, cfg.MasterPort)
+	grains := collectGrains(hostname)
+
 	for {
-		fmt.Printf("[*] Intentando conectar al Master en %s...\n", m.masterAddr)
-		conn, err := net.Dial("tcp", m.masterAddr)
+		fmt.Printf("[*] Intentando conectar al Master en %s...\n", serverAddr)
+		conn, err := net.Dial("tcp", serverAddr)
 		if err != nil {
-			fmt.Printf("[!] Conexión fallida. Reintentando en 5 segundos...\n")
-			time.Sleep(5 * time.Second)
+			fmt.Printf("[!] Conexión fallida. Reintentando en 3 segundos...\n")
+			time.Sleep(3 * time.Second)
 			continue
 		}
 
-		fmt.Println("[+] Conectado al Master. Enviando Handshake...")
-		if err := m.handshake(conn); err != nil {
+		fmt.Printf("[*] ¡Conectado al Master! Enviando Handshake como [%s]...\n", hostname)
+		hs := AgentHandshake{
+			Hostname: hostname,
+			Groups:   []string{"windows-nodes", "all-nodes"},
+			Grains:   grains,
+		}
+
+		hsBytes, _ := json.Marshal(hs)
+		hsBytes = append(hsBytes, '\n')
+		if _, err := conn.Write(hsBytes); err != nil {
 			conn.Close()
-			time.Sleep(5 * time.Second)
+			time.Sleep(2 * time.Second)
 			continue
 		}
 
-		m.listen(conn)
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			var msg Message
+			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+				continue
+			}
+
+			fmt.Printf("\n[+] Recibida orden multi-paso [JID: %s] para estado: %s\n", msg.JID, msg.State)
+
+			output, success := executePPSPayload(msg.Payload, msg.Pillars, grains)
+
+			resp := Response{
+				JID:      msg.JID,
+				Hostname: hostname,
+				Output:   output,
+				Success:  success,
+			}
+
+			respBytes, _ := json.Marshal(resp)
+			respBytes = append(respBytes, '\n')
+			conn.Write(respBytes)
+			fmt.Print("> ")
+		}
+
 		conn.Close()
-		fmt.Println("[-] Conexión perdida. Reconectando...")
+		fmt.Println("[!] Conexión perdida con el Master. Entrando en modo de reconexión...")
 		time.Sleep(3 * time.Second)
 	}
 }
 
-func (m *Minion) handshake(conn net.Conn) error {
-	grains := map[string]string{
-		"os":   runtime.GOOS,
-		"arch": runtime.GOARCH,
-		"cpus": fmt.Sprintf("%d", runtime.NumCPU()),
-		"env":  "development",
-	}
+func executePPSPayload(payload string, pillars map[string]string, grains map[string]string) (string, bool) {
+	cleanPayload := strings.ReplaceAll(payload, "\r\n", "\n")
+	blocks := strings.Split(cleanPayload, "# ---")
+	var cumulativeOutput strings.Builder
+	overallSuccess := true
 
-	hs := AgentHandshake{
-		Hostname: m.hostname,
-		Groups:   []string{"all", "macos-nodes"},
-		Grains:   grains,
-	}
-
-	data, err := json.Marshal(hs)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	_, err = conn.Write(data)
-	return err
-}
-
-func (m *Minion) listen(conn net.Conn) {
-	scanner := bufio.NewScanner(conn)
-	for scanner.Scan() {
-		var msg Message
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+	for i, block := range blocks {
+		blockClean := strings.TrimSpace(block)
+		if blockClean == "" {
 			continue
 		}
 
-		output, success := m.executeAction(msg.Action, msg.Payload, msg.Pillars)
+		cumulativeOutput.WriteString(fmt.Sprintf("--- Ejecutando Paso %d ---\n", i+1))
+		output, success := dispatchTask(blockClean, pillars, grains)
+		cumulativeOutput.WriteString(output + "\n")
 
-		resp := Response{
-			JID:      msg.JID,
-			Hostname: m.hostname,
-			Output:   output,
-			Success:  success,
-		}
-
-		respData, _ := json.Marshal(resp)
-		respData = append(respData, '\n')
-		conn.Write(respData)
-	}
-}
-
-// executeAction procesa de forma declarativa el manifiesto .pps recibido
-func (m *Minion) executeAction(action string, payload string, pillars map[string]string) (string, bool) {
-	switch action {
-	case "ping":
-		return "PONG: Minion vivo y coleando", true
-
-	case "apply":
-		if payload == "" {
-			return "FALLO: Manifiesto .pps vacío o no encontrado en el Master", false
-		}
-
-		// Intérprete genérico básico basado en el manifiesto .pps recibido:
-		// Buscamos dinámicamente las propiedades declaradas en el texto del manifiesto
-		var targetPath string
-		var fileContent string
-
-		lines := strings.Split(payload, "\n")
-		capturingContents := false
-		var contentBuilder strings.Builder
-
-		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "- name:") {
-				// Extraemos la ruta del archivo limpiando comillas
-				targetPath = strings.TrimSpace(strings.TrimPrefix(trimmed, "- name:"))
-				targetPath = strings.Trim(targetPath, "\"'")
-			} else if strings.HasPrefix(trimmed, "- contents: |") {
-				capturingContents = true
-				continue
-			}
-
-			if capturingContents {
-				// Si la línea deja de tener indentación de contenido, paramos de capturar
-				if line != "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
-					capturingContents = false
-				} else {
-					contentBuilder.WriteString(line + "\n")
-				}
-			}
-		}
-
-		if targetPath == "" {
-			return "FALLO: No se pudo determinar el parámetro '- name' en el manifiesto .pps", false
-		}
-
-		fileContent = contentBuilder.String()
-		// Limpiamos la indentación base del bloque YAML multilinea
-		cleanedLines := []string{}
-		for _, l := range strings.Split(fileContent, "\n") {
-			if strings.HasPrefix(l, "        ") {
-				cleanedLines = append(cleanedLines, l[8:])
-			} else if strings.HasPrefix(l, "    ") {
-				cleanedLines = append(cleanedLines, l[4:])
-			} else {
-				cleanedLines = append(cleanedLines, l)
-			}
-		}
-		finalContent := strings.TrimSpace(strings.Join(cleanedLines, "\n")) + "\n"
-
-		// Aseguramos el directorio de destino
-		dir := filepath.Dir(targetPath)
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			fmt.Printf("Error creando directorio: %v\n", err)
-			return fmt.Sprintf("Error creando directorio %s: %v", dir, err), false
-		}
-
-		// Escribimos el archivo en disco
-		if err := os.WriteFile(targetPath, []byte(finalContent), 0644); err != nil {
-			return fmt.Sprintf("Error escribiendo archivo %s: %v", targetPath, err), false
-		}
-
-		return fmt.Sprintf("Manifiesto .pps aplicado con éxito en '%s'", targetPath), true
-
-	default:
-		return fmt.Sprintf("Acción '%s' no soportada", action), false
-	}
-}
-
-func main() {
-	minion := NewMinion("127.0.0.1:9090")
-
-	exeName := filepath.Base(os.Args[0])
-
-	if exeName == "pepper-call" || (len(os.Args) >= 2 && os.Args[1] == "call") {
-		args := os.Args[1:]
-		if exeName != "pepper-call" && len(args) > 0 && args[0] == "call" {
-			args = args[1:]
-		}
-
-		if len(args) < 2 {
-			fmt.Println("Uso: pepper-call apply <estado>")
-			os.Exit(1)
-		}
-
-		action := args[0]
-		state := args[1]
-
-		localPillars := map[string]string{
-			"web_root": "/tmp/pepper-webroot",
-			"env":      "autonomous-local",
-			"port":     "8080",
-		}
-
-		// En ejecución local, simulamos la lectura del .pps
-		payload, _ := loadAndInterpolatePPSLocal(state, localPillars)
-
-		output, success := minion.executeAction(action, payload, localPillars)
-		status := "EXITO"
 		if !success {
-			status = "FALLO"
+			overallSuccess = false
+			cumulativeOutput.WriteString(fmt.Sprintf("[!] El paso %d falló. Abortando cadena.\n", i+1))
+			break
 		}
-		fmt.Printf("[%s] %s\n", status, output)
-		return
 	}
 
-	fmt.Printf("[*] Iniciando Minion en segundo plano para el Master (%s)...\n", minion.masterAddr)
-	minion.Run()
+	if overallSuccess {
+		cumulativeOutput.WriteString("\n[OK] Todas las tareas del manifiesto concluyeron con éxito.")
+	}
+	return cumulativeOutput.String(), overallSuccess
 }
 
-// Función auxiliar para leer .pps localmente en modo pepper-call
-func loadAndInterpolatePPSLocal(stateName string, pillars map[string]string) (string, error) {
-	filePath := filepath.Join("srv", "states", stateName+".pps")
-	contentBytes, err := os.ReadFile(filePath)
+func dispatchTask(block string, pillars map[string]string, grains map[string]string) (string, bool) {
+	lines := strings.Split(block, "\n")
+	firstLine := ""
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			firstLine = trimmed
+			break
+		}
+	}
+
+	if strings.HasPrefix(firstLine, "pkg.uptodate") {
+		return handlePkgUptodate(grains)
+	}
+
+	if strings.HasPrefix(firstLine, "file.managed") {
+		return executeFileManaged(block, pillars, grains)
+	}
+
+	if strings.HasPrefix(firstLine, "service.running") {
+		return handleServiceRunning(block, grains)
+	}
+
+	return fmt.Sprintf("[FALLO] Directiva desconocida en bloque:\n%s", firstLine), false
+}
+
+func handlePkgUptodate(grains map[string]string) (string, bool) {
+	osName := grains["os"]
+	var cmd *exec.Cmd
+
+	switch osName {
+	case "arch":
+		cmd = exec.Command("sudo", "pacman", "-Syu", "--noconfirm")
+	case "debian":
+		cmd = exec.Command("sudo", "apt-get", "update", "&&", "sudo", "apt-get", "upgrade", "-y")
+	case "windows":
+		return "[INFO] Simulación pkg.uptodate en Windows: Sistema al día.", true
+	default:
+		return fmt.Sprintf("[FALLO] OS no soportado para actualización: %s", osName), false
+	}
+
+	outputBytes, err := cmd.CombinedOutput()
+	outputStr := string(outputBytes)
 	if err != nil {
-		return "", err
+		return fmt.Sprintf("[FALLO] Error en actualización:\n%s", outputStr), false
 	}
-	content := string(contentBytes)
+	return fmt.Sprintf("[OK] Paquetes actualizados:\n%s", outputStr), true
+}
+
+func executeFileManaged(block string, pillars map[string]string, grains map[string]string) (string, bool) {
+	parts := strings.SplitN(block, "---", 2)
+	if len(parts) < 2 {
+		return "[FALLO] Bloque file.managed mal formado (falta separador interno '---')", false
+	}
+
+	headerPart := strings.TrimSpace(parts[0])
+	bodyPart := parts[1]
+
+	headerLines := strings.Split(headerPart, "\n")
+	var targetPath string
+	found := false
+	for _, hl := range headerLines {
+		trimmed := strings.TrimSpace(hl)
+		if strings.HasPrefix(trimmed, "file.managed:") {
+			targetPath = strings.TrimSpace(strings.TrimPrefix(trimmed, "file.managed:"))
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		return "[FALLO] No se encontró la directiva file.managed en el bloque", false
+	}
+
+	rendered := bodyPart
+	for k, v := range grains {
+		rendered = strings.ReplaceAll(rendered, fmt.Sprintf("{{ grains.%s }}", k), v)
+	}
 	for k, v := range pillars {
-		placeholder := fmt.Sprintf("{{ pillar['%s'] }}", k)
-		content = strings.ReplaceAll(content, placeholder, v)
+		rendered = strings.ReplaceAll(rendered, fmt.Sprintf("{{ pillar.%s }}", k), v)
 	}
-	return content, nil
+
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Sprintf("[FALLO] No se pudo crear directorio: %v", err), false
+	}
+
+	if err := os.WriteFile(targetPath, []byte(rendered), 0644); err != nil {
+		return fmt.Sprintf("[FALLO] No se pudo escribir archivo: %v", err), false
+	}
+
+	return fmt.Sprintf("[OK] Archivo gestionado en: %s", targetPath), true
+}
+
+func handleServiceRunning(block string, grains map[string]string) (string, bool) {
+	lines := strings.Split(block, "\n")
+	var serviceName string
+	enable := false
+
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if strings.HasPrefix(trimmed, "service.running:") {
+			serviceName = strings.TrimSpace(strings.TrimPrefix(trimmed, "service.running:"))
+		} else if strings.HasPrefix(trimmed, "enable:") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "enable:"))
+			if val == "true" {
+				enable = true
+			}
+		}
+	}
+
+	if serviceName == "" {
+		return "[FALLO] Bloque service.running sin nombre de servicio válido", false
+	}
+
+	osName := grains["os"]
+	var cmd *exec.Cmd
+
+	switch osName {
+	case "arch", "debian":
+		// Usamos systemd para Linux
+		if enable {
+			// Habilita y arranca de golpe
+			cmd = exec.Command("sudo", "systemctl", "enable", "--now", serviceName)
+		} else {
+			cmd = exec.Command("sudo", "systemctl", "start", serviceName)
+		}
+	case "windows":
+		// Simulación o comando nativo en Windows
+		if enable {
+			cmd = exec.Command("sc", "config", serviceName, "start=", "auto")
+		} else {
+			cmd = exec.Command("net", "start", serviceName)
+		}
+	default:
+		return fmt.Sprintf("[FALLO] OS no soportado para control de servicios: %s", osName), false
+	}
+
+	outputBytes, err := cmd.CombinedOutput()
+	outputStr := string(outputBytes)
+	if err != nil {
+		// En Windows 'net start' falla si ya está corriendo, lo manejamos de forma amable
+		if osName == "windows" && strings.Contains(outputStr, "service is already running") {
+			return fmt.Sprintf("[OK] El servicio [%s] ya estaba corriendo.", serviceName), true
+		}
+		return fmt.Sprintf("[FALLO] Error gestionando el servicio %s:\n%s", serviceName, outputStr), false
+	}
+
+	return fmt.Sprintf("[OK] Servicio [%s] asegurado y en ejecución.", serviceName), true
 }
