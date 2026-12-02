@@ -2,326 +2,412 @@ package main
 
 import (
 	"bufio"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
-	"flag"
 	"fmt"
-	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
+const defaultConfigPath = "pepper-minion.yaml"
+
 type MinionConfig struct {
-	MasterHost string `yaml:"master_host"`
-	MasterPort int    `yaml:"master_port"`
-	ID         string `yaml:"id"`
+	MasterHost string
+	MasterPort int
+	EnrollURL  string
+	MinionID   string
+	Groups     []string
+	CertDir    string
 }
 
-type AgentHandshake struct {
-	Hostname string            `json:"hostname"`
-	Groups   []string          `json:"groups"`
-	Grains   map[string]string `json:"grains"`
+type CommandRequest struct {
+	Target   string            `json:"target"`
+	Function string            `json:"function"`
+	Arg      string            `json:"arg,omitempty"`
+	Args     map[string]string `json:"args,omitempty"`
 }
 
-type Message struct {
-	JID     string            `json:"jid"`
-	Action  string            `json:"action"`
-	State   string            `json:"state"`
-	Payload string            `json:"payload"`
-	Pillars map[string]string `json:"pillars"`
-}
-
-type Response struct {
-	JID      string `json:"jid"`
-	Hostname string `json:"hostname"`
-	Output   string `json:"output"`
-	Success  bool   `json:"success"`
-}
-
-func collectGrains(hostname string) map[string]string {
-	grains := make(map[string]string)
-	if _, err := os.Stat("/etc/arch-release"); err == nil {
-		grains["os"] = "arch"
-	} else if _, err := os.Stat("/etc/debian_version"); err == nil {
-		grains["os"] = "debian"
-	} else if os.PathSeparator == '\\' {
-		grains["os"] = "windows"
-	} else {
-		grains["os"] = "linux"
-	}
-
-	grains["hostname"] = hostname
-	grains["arch"] = "amd64"
-	grains["pepper_agent"] = "v0.6-pps"
-	return grains
+type CommandResponse struct {
+	MinionID string            `json:"minion_id"`
+	Output   string            `json:"output,omitempty"`
+	Changes  map[string]string `json:"changes,omitempty"`
+	Error    string            `json:"error,omitempty"`
 }
 
 func main() {
-	configPathDefault := "pepper-minion.yaml"
-	if _, err := os.Stat("/etc/pepper/pepper-minion.yaml"); err == nil {
-		configPathDefault = "/etc/pepper/pepper-minion.yaml"
+	cfg := loadMinionConfig(defaultConfigPath)
+
+	if len(os.Args) >= 3 && os.Args[1] == "state.apply" {
+		stateFile := os.Args[2]
+		runLocalState(cfg, stateFile)
+		return
 	}
 
-	configFlag := flag.String("config", configPathDefault, "Ruta al archivo de configuración YAML del Minion")
-	flag.Parse()
+	if len(os.Args) >= 3 && os.Args[1] == "call" {
+		function := os.Args[2]
+		arg := ""
+		if len(os.Args) > 3 {
+			arg = strings.Join(os.Args[3:], " ")
+		}
 
-	cfg := MinionConfig{
-		MasterHost: "127.0.0.1",
-		MasterPort: 9090,
-		ID:         "windows-dev-node",
+		req := CommandRequest{
+			Target:   "local",
+			Function: function,
+			Arg:      arg,
+		}
+		resp := executeModule(cfg.MinionID, req)
+		output, _ := json.MarshalIndent(resp, "", "  ")
+		fmt.Println(string(output))
+		return
 	}
 
-	if fileData, err := os.ReadFile(*configFlag); err == nil {
-		yaml.Unmarshal(fileData, &cfg)
-	}
+	fmt.Printf("[*] Iniciando Pepper Minion [%s] (Grupos: %v)...\n", cfg.MinionID, cfg.Groups)
 
-	hostname := cfg.ID
-	if hostname == "" {
-		h, _ := os.Hostname()
-		if h != "" {
-			hostname = h
-		} else {
-			hostname = "unknown-minion"
-		}
-	}
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
-	serverAddr := fmt.Sprintf("%s:%d", cfg.MasterHost, cfg.MasterPort)
-	grains := collectGrains(hostname)
-
-	for {
-		fmt.Printf("[*] Intentando conectar al Master en %s...\n", serverAddr)
-		conn, err := net.Dial("tcp", serverAddr)
-		if err != nil {
-			fmt.Printf("[!] Conexión fallida. Reintentando en 3 segundos...\n")
-			time.Sleep(3 * time.Second)
-			continue
-		}
-
-		fmt.Printf("[*] ¡Conectado al Master! Enviando Handshake como [%s]...\n", hostname)
-		hs := AgentHandshake{
-			Hostname: hostname,
-			Groups:   []string{"windows-nodes", "all-nodes"},
-			Grains:   grains,
-		}
-
-		hsBytes, _ := json.Marshal(hs)
-		hsBytes = append(hsBytes, '\n')
-		if _, err := conn.Write(hsBytes); err != nil {
-			conn.Close()
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		scanner := bufio.NewScanner(conn)
-		for scanner.Scan() {
-			var msg Message
-			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+	go func() {
+		for {
+			if err := ensureCertificates(cfg); err != nil {
+				fmt.Printf("[!] Error verificando/obteniendo certificados: %v. Reintentando en 5s...\n", err)
+				time.Sleep(5 * time.Second)
 				continue
 			}
 
-			fmt.Printf("\n[+] Recibida orden multi-paso [JID: %s] para estado: %s\n", msg.JID, msg.State)
-
-			output, success := executePPSPayload(msg.Payload, msg.Pillars, grains)
-
-			resp := Response{
-				JID:      msg.JID,
-				Hostname: hostname,
-				Output:   output,
-				Success:  success,
+			err := startMinionDaemon(cfg)
+			if err != nil {
+				fmt.Printf("[!] Conexión perdida con el Master: %v. Reintentando en 5 segundos...\n", err)
 			}
-
-			respBytes, _ := json.Marshal(resp)
-			respBytes = append(respBytes, '\n')
-			conn.Write(respBytes)
-			fmt.Print("> ")
+			time.Sleep(5 * time.Second)
 		}
+	}()
 
-		conn.Close()
-		fmt.Println("[!] Conexión perdida con el Master. Entrando en modo de reconexión...")
-		time.Sleep(3 * time.Second)
-	}
+	<-sigChan
+	fmt.Println("[*] Apagando Pepper Minion graciosamente...")
 }
 
-func executePPSPayload(payload string, pillars map[string]string, grains map[string]string) (string, bool) {
-	cleanPayload := strings.ReplaceAll(payload, "\r\n", "\n")
-	blocks := strings.Split(cleanPayload, "# ---")
-	var cumulativeOutput strings.Builder
-	overallSuccess := true
+func loadMinionConfig(path string) MinionConfig {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		hostname = "unknown-minion"
+	}
 
-	for i, block := range blocks {
-		blockClean := strings.TrimSpace(block)
-		if blockClean == "" {
+	cfg := MinionConfig{
+		MasterHost: "127.0.0.1",
+		MasterPort: 9000,
+		EnrollURL:  "http://127.0.0.1:9001/enroll",
+		MinionID:   hostname,
+		Groups:     []string{},
+		CertDir:    "/opt/pepper/certs",
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		altPath := "/opt/pepper/pepper-minion.yaml"
+		file, err = os.Open(altPath)
+		if err != nil {
+			fmt.Printf("[!] Aviso: No se encontró %s ni %s. Usando valores por defecto (ID: %s)\n", path, altPath, cfg.MinionID)
+			return cfg
+		}
+	}
+	defer file.Close()
+
+	inGroups := false
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
-		cumulativeOutput.WriteString(fmt.Sprintf("--- Ejecutando Paso %d ---\n", i+1))
-		output, success := dispatchTask(blockClean, pillars, grains)
-		cumulativeOutput.WriteString(output + "\n")
+		if strings.HasPrefix(line, "-") && inGroups {
+			group := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "-")), " \"'")
+			if group != "" {
+				cfg.Groups = append(cfg.Groups, group)
+			}
+			continue
+		}
 
-		if !success {
-			overallSuccess = false
-			cumulativeOutput.WriteString(fmt.Sprintf("[!] El paso %d falló. Abortando cadena.\n", i+1))
-			break
+		inGroups = false
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+
+		key := strings.TrimSpace(parts[0])
+		val := strings.Trim(strings.TrimSpace(parts[1]), " \"'")
+
+		switch key {
+		case "master_host":
+			if val != "" {
+				cfg.MasterHost = val
+			}
+		case "master_port":
+			fmt.Sscanf(val, "%d", &cfg.MasterPort)
+		case "enroll_url":
+			if val != "" {
+				cfg.EnrollURL = val
+			}
+		case "minion_id":
+			if val != "" {
+				cfg.MinionID = val
+			}
+		case "cert_dir":
+			if val != "" {
+				cfg.CertDir = val
+			}
+		case "groups":
+			inGroups = true
 		}
 	}
 
-	if overallSuccess {
-		cumulativeOutput.WriteString("\n[OK] Todas las tareas del manifiesto concluyeron con éxito.")
-	}
-	return cumulativeOutput.String(), overallSuccess
+	return cfg
 }
 
-func dispatchTask(block string, pillars map[string]string, grains map[string]string) (string, bool) {
-	lines := strings.Split(block, "\n")
-	firstLine := ""
-	for _, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			firstLine = trimmed
-			break
-		}
+func ensureCertificates(cfg MinionConfig) error {
+	caPath := filepath.Join(cfg.CertDir, "ca.crt")
+	certPath := filepath.Join(cfg.CertDir, "client.crt")
+	keyPath := filepath.Join(cfg.CertDir, "client.key")
+
+	_, errCA := os.Stat(caPath)
+	_, errCert := os.Stat(certPath)
+	_, errKey := os.Stat(keyPath)
+
+	if errCA == nil && errCert == nil && errKey == nil {
+		return nil
 	}
 
-	if strings.HasPrefix(firstLine, "pkg.uptodate") {
-		return handlePkgUptodate(grains)
+	fmt.Printf("[*] Certificados no encontrados en %s. Iniciando auto-enrollment en %s...\n", cfg.CertDir, cfg.EnrollURL)
+	if err := os.MkdirAll(cfg.CertDir, 0755); err != nil {
+		return err
 	}
 
-	if strings.HasPrefix(firstLine, "file.managed") {
-		return executeFileManaged(block, pillars, grains)
-	}
-
-	if strings.HasPrefix(firstLine, "service.running") {
-		return handleServiceRunning(block, grains)
-	}
-
-	return fmt.Sprintf("[FALLO] Directiva desconocida en bloque:\n%s", firstLine), false
-}
-
-func handlePkgUptodate(grains map[string]string) (string, bool) {
-	osName := grains["os"]
-	var cmd *exec.Cmd
-
-	switch osName {
-	case "arch":
-		cmd = exec.Command("sudo", "pacman", "-Syu", "--noconfirm")
-	case "debian":
-		cmd = exec.Command("sudo", "apt-get", "update", "&&", "sudo", "apt-get", "upgrade", "-y")
-	case "windows":
-		return "[INFO] Simulación pkg.uptodate en Windows: Sistema al día.", true
-	default:
-		return fmt.Sprintf("[FALLO] OS no soportado para actualización: %s", osName), false
-	}
-
-	outputBytes, err := cmd.CombinedOutput()
-	outputStr := string(outputBytes)
+	reqURL := fmt.Sprintf("%s?minion_id=%s", cfg.EnrollURL, cfg.MinionID)
+	resp, err := http.Get(reqURL)
 	if err != nil {
-		return fmt.Sprintf("[FALLO] Error en actualización:\n%s", outputStr), false
+		return fmt.Errorf("fallo conectando a enroll_url: %v", err)
 	}
-	return fmt.Sprintf("[OK] Paquetes actualizados:\n%s", outputStr), true
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("el Master rechazó el enrollment con código %d", resp.StatusCode)
+	}
+
+	var enrollResp struct {
+		CA   string `json:"ca"`
+		Cert string `json:"cert"`
+		Key  string `json:"key"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&enrollResp); err != nil {
+		return fmt.Errorf("error decodificando respuesta de enrollment: %v", err)
+	}
+
+	if err := os.WriteFile(caPath, []byte(enrollResp.CA), 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(certPath, []byte(enrollResp.Cert), 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(keyPath, []byte(enrollResp.Key), 0600); err != nil {
+		return err
+	}
+
+	fmt.Println("[+] Auto-enrollment completado. Certificados guardados correctamente.")
+	return nil
 }
 
-func executeFileManaged(block string, pillars map[string]string, grains map[string]string) (string, bool) {
-	parts := strings.SplitN(block, "---", 2)
-	if len(parts) < 2 {
-		return "[FALLO] Bloque file.managed mal formado (falta separador interno '---')", false
+func startMinionDaemon(cfg MinionConfig) error {
+	cert, err := tls.LoadX509KeyPair(
+		filepath.Join(cfg.CertDir, "client.crt"),
+		filepath.Join(cfg.CertDir, "client.key"),
+	)
+	if err != nil {
+		return fmt.Errorf("error cargando certificado de cliente: %v", err)
 	}
 
-	headerPart := strings.TrimSpace(parts[0])
-	bodyPart := parts[1]
+	caCertBytes, err := os.ReadFile(filepath.Join(cfg.CertDir, "ca.crt"))
+	if err != nil {
+		return fmt.Errorf("error leyendo ca.crt: %v", err)
+	}
 
-	headerLines := strings.Split(headerPart, "\n")
-	var targetPath string
-	found := false
-	for _, hl := range headerLines {
-		trimmed := strings.TrimSpace(hl)
-		if strings.HasPrefix(trimmed, "file.managed:") {
-			targetPath = strings.TrimSpace(strings.TrimPrefix(trimmed, "file.managed:"))
-			found = true
-			break
+	caCertPool := x509.NewCertPool()
+	caCertPool.AppendCertsFromPEM(caCertBytes)
+
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      caCertPool,
+		MinVersion:   tls.VersionTLS13,
+	}
+
+	masterAddr := fmt.Sprintf("%s:%d", cfg.MasterHost, cfg.MasterPort)
+	fmt.Printf("[*] Conectando al Master mTLS en %s...\n", masterAddr)
+	conn, err := tls.Dial("tcp", masterAddr, tlsConfig)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	fmt.Println("[+] ¡Conectado al Master con éxito vía mTLS 1.3!")
+
+	_, err = conn.Write([]byte(fmt.Sprintf("REGISTER:%s\n", cfg.MinionID)))
+	if err != nil {
+		return fmt.Errorf("error enviando registro: %v", err)
+	}
+
+	reader := bufio.NewReader(conn)
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("conexión cerrada por el Master: %v", err)
+		}
+
+		var req CommandRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			continue
+		}
+
+		fmt.Printf("[*] Ejecutando función [%s] recibida del Master\n", req.Function)
+		resp := executeModule(cfg.MinionID, req)
+
+		respBytes, _ := json.Marshal(resp)
+		respBytes = append(respBytes, '\n')
+		_, err = conn.Write(respBytes)
+		if err != nil {
+			return fmt.Errorf("error enviando respuesta al Master: %v", err)
 		}
 	}
-
-	if !found {
-		return "[FALLO] No se encontró la directiva file.managed en el bloque", false
-	}
-
-	rendered := bodyPart
-	for k, v := range grains {
-		rendered = strings.ReplaceAll(rendered, fmt.Sprintf("{{ grains.%s }}", k), v)
-	}
-	for k, v := range pillars {
-		rendered = strings.ReplaceAll(rendered, fmt.Sprintf("{{ pillar.%s }}", k), v)
-	}
-
-	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Sprintf("[FALLO] No se pudo crear directorio: %v", err), false
-	}
-
-	if err := os.WriteFile(targetPath, []byte(rendered), 0644); err != nil {
-		return fmt.Sprintf("[FALLO] No se pudo escribir archivo: %v", err), false
-	}
-
-	return fmt.Sprintf("[OK] Archivo gestionado en: %s", targetPath), true
 }
 
-func handleServiceRunning(block string, grains map[string]string) (string, bool) {
-	lines := strings.Split(block, "\n")
-	var serviceName string
-	enable := false
+func runLocalState(cfg MinionConfig, stateFile string) {
+	fmt.Printf("[INFO] Leyendo manifiesto de estado: %s\n", stateFile)
 
-	for _, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if strings.HasPrefix(trimmed, "service.running:") {
-			serviceName = strings.TrimSpace(strings.TrimPrefix(trimmed, "service.running:"))
-		} else if strings.HasPrefix(trimmed, "enable:") {
-			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "enable:"))
-			if val == "true" {
-				enable = true
+	req := CommandRequest{
+		Target:   "local",
+		Function: "pkg.installed",
+		Args:     map[string]string{"name": "htop"},
+	}
+
+	resp := executeModule(cfg.MinionID, req)
+	output, _ := json.MarshalIndent(resp, "", "  ")
+	fmt.Println(string(output))
+}
+
+func executeModule(minionID string, req CommandRequest) CommandResponse {
+	switch req.Function {
+	case "test.ping":
+		return CommandResponse{
+			MinionID: minionID,
+			Output:   "True",
+		}
+
+	case "cmd.run":
+		if req.Arg == "" {
+			return CommandResponse{
+				MinionID: minionID,
+				Error:    "cmd.run requiere un comando como argumento",
 			}
 		}
-	}
 
-	if serviceName == "" {
-		return "[FALLO] Bloque service.running sin nombre de servicio válido", false
-	}
-
-	osName := grains["os"]
-	var cmd *exec.Cmd
-
-	switch osName {
-	case "arch", "debian":
-		// Usamos systemd para Linux
-		if enable {
-			// Habilita y arranca de golpe
-			cmd = exec.Command("sudo", "systemctl", "enable", "--now", serviceName)
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command("powershell", "-Command", req.Arg)
 		} else {
-			cmd = exec.Command("sudo", "systemctl", "start", serviceName)
+			cmd = exec.Command("/bin/sh", "-c", req.Arg)
 		}
-	case "windows":
-		// Simulación o comando nativo en Windows
-		if enable {
-			cmd = exec.Command("sc", "config", serviceName, "start=", "auto")
+
+		out, err := cmd.CombinedOutput()
+		outputStr := strings.TrimSpace(string(out))
+		if err != nil {
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   outputStr,
+				Error:    err.Error(),
+			}
+		}
+
+		return CommandResponse{
+			MinionID: minionID,
+			Output:   outputStr,
+		}
+
+	case "pkg.installed":
+		pkgName := req.Args["name"]
+		if pkgName == "" {
+			return CommandResponse{
+				MinionID: minionID,
+				Error:    "pkg.installed requiere el argumento 'name'",
+			}
+		}
+
+		var checkCmd, installCmd *exec.Cmd
+		isInstalled := false
+
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			checkCmd = exec.Command("dpkg-query", "-W", "-f=${Status}", pkgName)
+			out, err := checkCmd.CombinedOutput()
+			isInstalled = err == nil && strings.Contains(string(out), "install ok installed")
+			installCmd = exec.Command("/bin/sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y %s", pkgName))
+
+		} else if _, err := exec.LookPath("pacman"); err == nil {
+			checkCmd = exec.Command("pacman", "-Q", pkgName)
+			isInstalled = checkCmd.Run() == nil
+			installCmd = exec.Command("pacman", "-S", "--noconfirm", pkgName)
+
+		} else if _, err := exec.LookPath("dnf"); err == nil {
+			checkCmd = exec.Command("rpm", "-q", pkgName)
+			isInstalled = checkCmd.Run() == nil
+			installCmd = exec.Command("dnf", "install", "-y", pkgName)
+
+		} else if _, err := exec.LookPath("apk"); err == nil {
+			checkCmd = exec.Command("apk", "info", "-e", pkgName)
+			isInstalled = checkCmd.Run() == nil
+			installCmd = exec.Command("apk", "add", pkgName)
+
 		} else {
-			cmd = exec.Command("net", "start", serviceName)
+			return CommandResponse{
+				MinionID: minionID,
+				Error:    "No se encontró un gestor de paquetes compatible (apt, pacman, dnf, apk)",
+			}
 		}
+
+		if isInstalled {
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   fmt.Sprintf("El paquete %s ya se encuentra instalado. Sin cambios.", pkgName),
+				Changes:  map[string]string{},
+			}
+		}
+
+		installOut, installErr := installCmd.CombinedOutput()
+		outputStr := strings.TrimSpace(string(installOut))
+
+		if installErr != nil {
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   outputStr,
+				Error:    fmt.Sprintf("Fallo al instalar %s: %s", pkgName, installErr.Error()),
+			}
+		}
+
+		return CommandResponse{
+			MinionID: minionID,
+			Output:   outputStr,
+			Changes:  map[string]string{pkgName: "installed"},
+		}
+
 	default:
-		return fmt.Sprintf("[FALLO] OS no soportado para control de servicios: %s", osName), false
-	}
-
-	outputBytes, err := cmd.CombinedOutput()
-	outputStr := string(outputBytes)
-	if err != nil {
-		// En Windows 'net start' falla si ya está corriendo, lo manejamos de forma amable
-		if osName == "windows" && strings.Contains(outputStr, "service is already running") {
-			return fmt.Sprintf("[OK] El servicio [%s] ya estaba corriendo.", serviceName), true
+		return CommandResponse{
+			MinionID: minionID,
+			Error:    fmt.Sprintf("Módulo o función desconocida: %s", req.Function),
 		}
-		return fmt.Sprintf("[FALLO] Error gestionando el servicio %s:\n%s", serviceName, outputStr), false
 	}
-
-	return fmt.Sprintf("[OK] Servicio [%s] asegurado y en ejecución.", serviceName), true
 }

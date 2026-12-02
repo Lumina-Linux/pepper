@@ -1,4 +1,5 @@
 master_host: "127.0.0.1"
+enroll_url: "http://head.age.com:9001/enroll"
 master_port: 9090
 minion_id: "windows-dev-node"
 groups:
