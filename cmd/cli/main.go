@@ -6,29 +6,61 @@ import (
 	"net"
 	"os"
 	"strings"
-	"time"
 )
+
+var Version = "1.0.0"
 
 const socketPath = "/tmp/pepper.sock"
 
 type CommandRequest struct {
-	Target   string `json:"target"`
-	Function string `json:"function"`
-	Arg      string `json:"arg"`
+	Target   string            `json:"target"`
+	Function string            `json:"function"`
+	Arg      string            `json:"arg,omitempty"`
+	Args     map[string]string `json:"args,omitempty"`
 }
 
 type CommandResponse struct {
-	MinionID string `json:"minion_id"`
-	Output   string `json:"output"`
-	Error    string `json:"error,omitempty"`
+	MinionID string            `json:"minion_id"`
+	Output   string            `json:"output,omitempty"`
+	Changes  map[string]string `json:"changes,omitempty"`
+	Error    string            `json:"error,omitempty"`
+}
+
+func printHelp() {
+	fmt.Printf("Pepper CLI v%s - Master Control Utility\n\n", Version)
+	fmt.Println("Usage: pepper <target> <function> [argument]")
+	fmt.Println("\nTargets:")
+	fmt.Println("  '*'          All connected minions")
+	fmt.Println("  'infra'      Specific minion ID")
+	fmt.Println("  '@homelab'   All minions in a group")
+	fmt.Println("\nOptions:")
+	fmt.Println("  -v, --version    Show version and exit")
+	fmt.Println("  -h, --help       Show this help message")
+	fmt.Println("\nExamples:")
+	fmt.Println("  pepper '*' test.ping")
+	fmt.Println("  pepper '*' test.version")
+	fmt.Println("  pepper '@homelab' cmd.run \"uptime\"")
+	fmt.Println("  pepper 'infra' state.apply base")
+	fmt.Println("  pepper '*' state.apply highstate")
 }
 
 func main() {
+	if len(os.Args) < 2 {
+		printHelp()
+		os.Exit(1)
+	}
+
+	switch os.Args[1] {
+	case "-v", "--version":
+		fmt.Printf("pepper %s\n", Version)
+		return
+	case "-h", "--help":
+		printHelp()
+		return
+	}
+
 	if len(os.Args) < 3 {
-		fmt.Println("Uso: pepper <target> <funcion> [argumentos]")
-		fmt.Println("Ejemplos:")
-		fmt.Println("  pepper '*' test.ping")
-		fmt.Println("  pepper infra cmd.run 'uname -a'")
+		printHelp()
 		os.Exit(1)
 	}
 
@@ -39,10 +71,9 @@ func main() {
 		arg = strings.Join(os.Args[3:], " ")
 	}
 
-	conn, err := net.DialTimeout("unix", socketPath, 3*time.Second)
+	conn, err := net.Dial("unix", socketPath)
 	if err != nil {
-		fmt.Printf("[!] No se pudo conectar al demonio pepper-master (%s): %v\n", socketPath, err)
-		fmt.Println("    ¿Está corriendo el servicio 'pepper-master'?")
+		fmt.Fprintf(os.Stderr, "[!] Could not connect to Pepper Master at %s: %v\n", socketPath, err)
 		os.Exit(1)
 	}
 	defer conn.Close()
@@ -54,25 +85,31 @@ func main() {
 	}
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		fmt.Printf("[!] Error enviando orden al Master: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[!] Failed to send command: %v\n", err)
 		os.Exit(1)
 	}
 
 	var results []CommandResponse
 	if err := json.NewDecoder(conn).Decode(&results); err != nil {
-		fmt.Printf("[!] Error leyendo respuesta del Master: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[!] Failed to read response from Master: %v\n", err)
 		os.Exit(1)
 	}
 
 	for _, res := range results {
-		fmt.Printf("\033[1;36m%s:\033[0m\n", res.MinionID)
-		if res.Error != "" {
-			fmt.Printf("  \033[1;31m[ERROR]\033[0m %s\n", res.Error)
-			if res.Output != "" {
-				fmt.Printf("  %s\n", strings.ReplaceAll(res.Output, "\n", "\n  "))
+		fmt.Printf("%s:\n", res.MinionID)
+		if res.Output != "" {
+			for _, line := range strings.Split(res.Output, "\n") {
+				fmt.Printf("  %s\n", line)
 			}
-		} else {
-			fmt.Printf("  \033[1;32m%s\033[0m\n", strings.ReplaceAll(res.Output, "\n", "\n  "))
+		}
+		if len(res.Changes) > 0 {
+			fmt.Println("  Changes:")
+			for k, v := range res.Changes {
+				fmt.Printf("    %s: %s\n", k, v)
+			}
+		}
+		if res.Error != "" {
+			fmt.Printf("  [ERROR] %s\n", res.Error)
 		}
 	}
 }
