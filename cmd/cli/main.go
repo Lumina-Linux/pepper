@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 const socketPath = "/tmp/pepper.sock"
 
@@ -28,7 +28,9 @@ type CommandResponse struct {
 
 func printHelp() {
 	fmt.Printf("Pepper CLI v%s - Master Control Utility\n\n", Version)
-	fmt.Println("Usage: pepper <target> <function> [argument]")
+	fmt.Println("Usage:")
+	fmt.Println("  pepper <target> <function> [argument]")
+	fmt.Println("  pepper key <list|accept|reject> [minion_id]")
 	fmt.Println("\nTargets:")
 	fmt.Println("  '*'          All connected minions")
 	fmt.Println("  'infra'      Specific minion ID")
@@ -37,10 +39,10 @@ func printHelp() {
 	fmt.Println("  -v, --version    Show version and exit")
 	fmt.Println("  -h, --help       Show this help message")
 	fmt.Println("\nExamples:")
+	fmt.Println("  pepper key list")
+	fmt.Println("  pepper key accept backend")
 	fmt.Println("  pepper '*' test.ping")
 	fmt.Println("  pepper '*' test.version")
-	fmt.Println("  pepper '@homelab' cmd.run \"uptime\"")
-	fmt.Println("  pepper 'infra' state.apply base")
 	fmt.Println("  pepper '*' state.apply highstate")
 }
 
@@ -59,16 +61,33 @@ func main() {
 		return
 	}
 
-	if len(os.Args) < 3 {
-		printHelp()
-		os.Exit(1)
-	}
-
-	target := os.Args[1]
-	function := os.Args[2]
-	arg := ""
-	if len(os.Args) > 3 {
-		arg = strings.Join(os.Args[3:], " ")
+	var req CommandRequest
+	if os.Args[1] == "key" {
+		if len(os.Args) < 3 {
+			printHelp()
+			os.Exit(1)
+		}
+		req = CommandRequest{
+			Target:   "master",
+			Function: "key." + os.Args[2],
+		}
+		if len(os.Args) > 3 {
+			req.Arg = os.Args[3]
+		}
+	} else {
+		if len(os.Args) < 3 {
+			printHelp()
+			os.Exit(1)
+		}
+		arg := ""
+		if len(os.Args) > 3 {
+			arg = strings.Join(os.Args[3:], " ")
+		}
+		req = CommandRequest{
+			Target:   os.Args[1],
+			Function: os.Args[2],
+			Arg:      arg,
+		}
 	}
 
 	conn, err := net.Dial("unix", socketPath)
@@ -77,12 +96,6 @@ func main() {
 		os.Exit(1)
 	}
 	defer conn.Close()
-
-	req := CommandRequest{
-		Target:   target,
-		Function: function,
-		Arg:      arg,
-	}
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed to send command: %v\n", err)

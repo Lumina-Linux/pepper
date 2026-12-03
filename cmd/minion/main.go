@@ -2,9 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,19 +22,22 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 const defaultConfigPath = "pepper-minion.yaml"
 
 type MinionConfig struct {
-	MasterHost string
-	MasterPort int
-	EnrollURL  string
-	MinionID   string
-	Groups     []string
-	CertDir    string
+	MasterHost  string   `yaml:"master_host"`
+	MasterPort  int      `yaml:"master_port"`
+	EnrollURL   string   `yaml:"enroll_url"`
+	EnrollToken string   `yaml:"enroll_token"`
+	MinionID    string   `yaml:"minion_id"`
+	Groups      []string `yaml:"groups"`
+	CertDir     string   `yaml:"cert_dir"`
 }
 
 type CommandRequest struct {
@@ -71,7 +79,7 @@ func main() {
 	go func() {
 		for {
 			if err := ensureCertificates(cfg); err != nil {
-				fmt.Printf("[!] Error verifying/fetching certificates: %v. Retrying in 5s...\n", err)
+				fmt.Printf("[!] %v. Retrying in 5s...\n", err)
 				time.Sleep(5 * time.Second)
 				continue
 			}
@@ -103,67 +111,44 @@ func loadMinionConfig(path string) MinionConfig {
 		CertDir:    "/opt/pepper/certs",
 	}
 
-	file, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		altPath := "/opt/pepper/pepper-minion.yaml"
-		file, err = os.Open(altPath)
+		data, err = os.ReadFile(altPath)
 		if err != nil {
 			fmt.Printf("[!] Warning: Neither %s nor %s found. Using defaults (ID: %s)\n", path, altPath, cfg.MinionID)
 			return cfg
 		}
 	}
-	defer file.Close()
 
-	inGroups := false
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		fmt.Printf("[!] Warning: failed to parse minion YAML: %v\n", err)
+	}
+	return cfg
+}
 
-		if strings.HasPrefix(line, "-") && inGroups {
-			group := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "-")), " \"'")
-			if group != "" {
-				cfg.Groups = append(cfg.Groups, group)
+func loadOrCreatePrivateKey(keyPath string) (*rsa.PrivateKey, error) {
+	if keyBytes, err := os.ReadFile(keyPath); err == nil {
+		block, _ := pem.Decode(keyBytes)
+		if block != nil {
+			if priv, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+				return priv, nil
 			}
-			continue
-		}
-
-		inGroups = false
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		key := strings.TrimSpace(parts[0])
-		val := strings.Trim(strings.TrimSpace(parts[1]), " \"'")
-
-		switch key {
-		case "master_host":
-			if val != "" {
-				cfg.MasterHost = val
-			}
-		case "master_port":
-			fmt.Sscanf(val, "%d", &cfg.MasterPort)
-		case "enroll_url":
-			if val != "" {
-				cfg.EnrollURL = val
-			}
-		case "minion_id":
-			if val != "" {
-				cfg.MinionID = val
-			}
-		case "cert_dir":
-			if val != "" {
-				cfg.CertDir = val
-			}
-		case "groups":
-			inGroups = true
 		}
 	}
 
-	return cfg
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
+	})
+	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+		return nil, err
+	}
+	return privKey, nil
 }
 
 func ensureCertificates(cfg MinionConfig) error {
@@ -179,18 +164,44 @@ func ensureCertificates(cfg MinionConfig) error {
 		return nil
 	}
 
-	fmt.Printf("[*] Certificates not found in %s. Starting auto-enrollment at %s...\n", cfg.CertDir, cfg.EnrollURL)
 	if err := os.MkdirAll(cfg.CertDir, 0755); err != nil {
 		return err
 	}
 
+	privKey, err := loadOrCreatePrivateKey(keyPath)
+	if err != nil {
+		return fmt.Errorf("failed to generate/load local private key: %v", err)
+	}
+
+	csrTemplate := x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: cfg.MinionID},
+	}
+	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, &csrTemplate, privKey)
+	if err != nil {
+		return fmt.Errorf("failed to create CSR: %v", err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrBytes})
+
 	reqURL := fmt.Sprintf("%s?minion_id=%s", cfg.EnrollURL, cfg.MinionID)
-	resp, err := http.Get(reqURL)
+	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(csrPEM))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-pem-file")
+	if cfg.EnrollToken != "" {
+		req.Header.Set("X-Pepper-Token", cfg.EnrollToken)
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to connect to enroll_url: %v", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusAccepted {
+		return fmt.Errorf("CSR sent to Master. Waiting for approval (run: pepper key accept %s)", cfg.MinionID)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("Master rejected enrollment with status code %d", resp.StatusCode)
 	}
@@ -198,7 +209,6 @@ func ensureCertificates(cfg MinionConfig) error {
 	var enrollResp struct {
 		CA   string `json:"ca"`
 		Cert string `json:"cert"`
-		Key  string `json:"key"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&enrollResp); err != nil {
 		return fmt.Errorf("error decoding enrollment response: %v", err)
@@ -210,11 +220,8 @@ func ensureCertificates(cfg MinionConfig) error {
 	if err := os.WriteFile(certPath, []byte(enrollResp.Cert), 0644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(keyPath, []byte(enrollResp.Key), 0600); err != nil {
-		return err
-	}
 
-	fmt.Println("[+] Auto-enrollment completed. Certificates saved successfully.")
+	fmt.Println("[+] CSR approved. Certificates saved successfully (private key stayed local).")
 	return nil
 }
 
@@ -285,23 +292,14 @@ func startMinionDaemon(cfg MinionConfig) error {
 func executeModule(minionID string, req CommandRequest) CommandResponse {
 	switch req.Function {
 	case "test.ping":
-		return CommandResponse{
-			MinionID: minionID,
-			Output:   "True",
-		}
+		return CommandResponse{MinionID: minionID, Output: "True"}
 
 	case "test.version":
-		return CommandResponse{
-			MinionID: minionID,
-			Output:   fmt.Sprintf("pepper-minion %s", Version),
-		}
+		return CommandResponse{MinionID: minionID, Output: fmt.Sprintf("pepper-minion %s", Version)}
 
 	case "cmd.run":
 		if req.Arg == "" {
-			return CommandResponse{
-				MinionID: minionID,
-				Error:    "cmd.run requires a command argument",
-			}
+			return CommandResponse{MinionID: minionID, Error: "cmd.run requires a command argument"}
 		}
 
 		var cmd *exec.Cmd
@@ -314,25 +312,14 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		out, err := cmd.CombinedOutput()
 		outputStr := strings.TrimSpace(string(out))
 		if err != nil {
-			return CommandResponse{
-				MinionID: minionID,
-				Output:   outputStr,
-				Error:    err.Error(),
-			}
+			return CommandResponse{MinionID: minionID, Output: outputStr, Error: err.Error()}
 		}
-
-		return CommandResponse{
-			MinionID: minionID,
-			Output:   outputStr,
-		}
+		return CommandResponse{MinionID: minionID, Output: outputStr}
 
 	case "pkg.installed":
 		pkgName := req.Args["name"]
 		if pkgName == "" {
-			return CommandResponse{
-				MinionID: minionID,
-				Error:    "pkg.installed requires the 'name' argument",
-			}
+			return CommandResponse{MinionID: minionID, Error: "pkg.installed requires the 'name' argument"}
 		}
 
 		var checkCmd, installCmd *exec.Cmd
@@ -343,27 +330,20 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 			out, err := checkCmd.CombinedOutput()
 			isInstalled = err == nil && strings.Contains(string(out), "install ok installed")
 			installCmd = exec.Command("/bin/sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y %s", pkgName))
-
 		} else if _, err := exec.LookPath("pacman"); err == nil {
 			checkCmd = exec.Command("pacman", "-Q", pkgName)
 			isInstalled = checkCmd.Run() == nil
 			installCmd = exec.Command("pacman", "-S", "--noconfirm", pkgName)
-
 		} else if _, err := exec.LookPath("dnf"); err == nil {
 			checkCmd = exec.Command("rpm", "-q", pkgName)
 			isInstalled = checkCmd.Run() == nil
 			installCmd = exec.Command("dnf", "install", "-y", pkgName)
-
 		} else if _, err := exec.LookPath("apk"); err == nil {
 			checkCmd = exec.Command("apk", "info", "-e", pkgName)
 			isInstalled = checkCmd.Run() == nil
 			installCmd = exec.Command("apk", "add", pkgName)
-
 		} else {
-			return CommandResponse{
-				MinionID: minionID,
-				Error:    "No supported package manager found (apt, pacman, dnf, apk)",
-			}
+			return CommandResponse{MinionID: minionID, Error: "No supported package manager found (apt, pacman, dnf, apk)"}
 		}
 
 		if isInstalled {
@@ -392,10 +372,7 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 	case "service.running":
 		svcName := req.Args["name"]
 		if svcName == "" {
-			return CommandResponse{
-				MinionID: minionID,
-				Error:    "service.running requires the 'name' argument",
-			}
+			return CommandResponse{MinionID: minionID, Error: "service.running requires the 'name' argument"}
 		}
 
 		shouldReload := req.Args["reload"] == "true"
@@ -453,10 +430,7 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		group := req.Args["group"]
 
 		if filePath == "" {
-			return CommandResponse{
-				MinionID: minionID,
-				Error:    "file.managed requires the 'name' argument",
-			}
+			return CommandResponse{MinionID: minionID, Error: "file.managed requires the 'name' argument"}
 		}
 
 		changed := false
@@ -464,16 +438,10 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		if readErr != nil || string(existingContent) != content {
 			dir := filepath.Dir(filePath)
 			if err := os.MkdirAll(dir, 0755); err != nil {
-				return CommandResponse{
-					MinionID: minionID,
-					Error:    fmt.Sprintf("Failed to create parent directories for %s: %v", filePath, err),
-				}
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to create parent directories for %s: %v", filePath, err)}
 			}
 			if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
-				return CommandResponse{
-					MinionID: minionID,
-					Error:    fmt.Sprintf("Failed to write file %s: %v", filePath, err),
-				}
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to write file %s: %v", filePath, err)}
 			}
 			changed = true
 		}
@@ -481,17 +449,11 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		if modeStr != "" {
 			modeVal, err := strconv.ParseUint(modeStr, 8, 32)
 			if err != nil {
-				return CommandResponse{
-					MinionID: minionID,
-					Error:    fmt.Sprintf("Invalid file mode '%s': %v", modeStr, err),
-				}
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Invalid file mode '%s': %v", modeStr, err)}
 			}
 			if info, err := os.Stat(filePath); err == nil && info.Mode().Perm() != os.FileMode(modeVal) {
 				if err := os.Chmod(filePath, os.FileMode(modeVal)); err != nil {
-					return CommandResponse{
-						MinionID: minionID,
-						Error:    fmt.Sprintf("Failed to chmod %s: %v", filePath, err),
-					}
+					return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to chmod %s: %v", filePath, err)}
 				}
 				changed = true
 			}
@@ -502,28 +464,19 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 			if owner != "" {
 				u, err := user.Lookup(owner)
 				if err != nil {
-					return CommandResponse{
-						MinionID: minionID,
-						Error:    fmt.Sprintf("Unknown user '%s': %v", owner, err),
-					}
+					return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown user '%s': %v", owner, err)}
 				}
 				uid, _ = strconv.Atoi(u.Uid)
 			}
 			if group != "" {
 				g, err := user.LookupGroup(group)
 				if err != nil {
-					return CommandResponse{
-						MinionID: minionID,
-						Error:    fmt.Sprintf("Unknown group '%s': %v", group, err),
-					}
+					return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown group '%s': %v", group, err)}
 				}
 				gid, _ = strconv.Atoi(g.Gid)
 			}
 			if err := os.Chown(filePath, uid, gid); err != nil {
-				return CommandResponse{
-					MinionID: minionID,
-					Error:    fmt.Sprintf("Failed to chown %s: %v", filePath, err),
-				}
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to chown %s: %v", filePath, err)}
 			}
 		}
 
@@ -542,9 +495,6 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		}
 
 	default:
-		return CommandResponse{
-			MinionID: minionID,
-			Error:    fmt.Sprintf("Unknown module or function: %s", req.Function),
-		}
+		return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown module or function: %s", req.Function)}
 	}
 }

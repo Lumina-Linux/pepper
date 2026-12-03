@@ -1,0 +1,45 @@
+# ==============================================================================
+# Pepper Minion & pepper-call Configuration (v1.1.0)
+# Copy this file to /opt/pepper/pepper-minion.yaml (or keep it next to the binary)
+# Both `pepper-minion` and `pepper-call` read this file.
+# ==============================================================================
+
+# Hostname or IP address of the Pepper Master.
+# IMPORTANT: This exact value must be listed in the Master's `cert_sans` so
+# mTLS 1.3 certificate verification succeeds.
+# Default: "127.0.0.1"
+master_host: "pepper-master.example.com"
+
+# TCP port where the Master is listening for mTLS 1.3 connections.
+# Default: 9000
+master_port: 9000
+
+# Full HTTP URL of the Master's CSR enrollment endpoint.
+# Used only during initial bootstrap when client.crt / ca.crt are not yet present.
+# Default: "http://127.0.0.1:9001/enroll"
+enroll_url: "http://pepper-master.example.com:9001/enroll"
+
+# Optional shared secret for zero-touch auto-enrollment.
+# - Leave empty ("") to use manual approval: the minion will submit its CSR and
+#   retry every 5 seconds until an admin runs `pepper key accept <minion_id>`.
+# - Set this to match the Master's `enroll_token` to enroll immediately.
+enroll_token: ""
+
+# Unique identifier for this node.
+# Used for targeting (`pepper 'web-01' ...`), certificate CommonName, top.pps
+# matching, and host-specific Pillar files (<minion_id>.yaml).
+# If omitted, falls back to the system hostname.
+minion_id: "web-01"
+
+# Local directory where the minion generates and stores its private key
+# (client.key), signed client certificate (client.crt), and the Master's CA
+# certificate (ca.crt).
+# Default: "/opt/pepper/certs"
+cert_dir: "/opt/pepper/certs"
+
+# Logical groups this node belongs to.
+# Used for group targeting (`pepper '@webservers' ...`), top.pps state
+# assignment, and group-level Pillar files (<group>.yaml).
+groups:
+  - linux
+  - webservers

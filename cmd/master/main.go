@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -21,22 +22,26 @@ import (
 	"sync"
 	"text/template"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 const (
-	certDir    = "/opt/pepper/certs"
 	configPath = "pepper-master.yaml"
 	socketPath = "/tmp/pepper.sock"
 )
 
 type MasterConfig struct {
-	MasterHost  string `json:"master_host"`
-	MasterPort  int    `json:"master_port"`
-	EnrollPort  int    `json:"enroll_port"`
-	StateTree   string `json:"state_tree"`
-	PillarRoots string `json:"pillar_roots"`
+	MasterHost  string   `yaml:"master_host"`
+	MasterPort  int      `yaml:"master_port"`
+	EnrollPort  int      `yaml:"enroll_port"`
+	EnrollToken string   `yaml:"enroll_token"`
+	CertDir     string   `yaml:"cert_dir"`
+	StateTree   string   `yaml:"state_tree"`
+	PillarRoots string   `yaml:"pillar_roots"`
+	CertSANs    []string `yaml:"cert_sans"`
 }
 
 type CommandRequest struct {
@@ -99,15 +104,17 @@ func main() {
 		log.Fatalf("[!] Critical error loading Master configuration: %v", err)
 	}
 
-	if err := setupMasterPKI(cfg.MasterHost); err != nil {
+	if err := setupMasterPKI(cfg); err != nil {
 		log.Fatalf("[!] Error setting up Master PKI: %v", err)
 	}
 
 	go func() {
 		mux := http.NewServeMux()
-		mux.HandleFunc("/enroll", handleEnrollmentHTTP)
+		mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
+			handleEnrollmentHTTP(w, r, cfg)
+		})
 		enrollAddr := fmt.Sprintf("%s:%d", cfg.MasterHost, cfg.EnrollPort)
-		fmt.Printf("[*] HTTP Auto-Enrollment endpoint active at %s\n", enrollAddr)
+		fmt.Printf("[*] HTTP CSR Enrollment endpoint active at %s\n", enrollAddr)
 		if err := http.ListenAndServe(enrollAddr, mux); err != nil {
 			fmt.Printf("[!] Enrollment HTTP server error: %v\n", err)
 		}
@@ -116,14 +123,14 @@ func main() {
 	go startControlSocket(cfg)
 
 	cert, err := tls.LoadX509KeyPair(
-		filepath.Join(certDir, "server.crt"),
-		filepath.Join(certDir, "server.key"),
+		filepath.Join(cfg.CertDir, "server.crt"),
+		filepath.Join(cfg.CertDir, "server.key"),
 	)
 	if err != nil {
 		log.Fatalf("[!] Error loading server certificate: %v", err)
 	}
 
-	caCertBytes, err := os.ReadFile(filepath.Join(certDir, "ca.crt"))
+	caCertBytes, err := os.ReadFile(filepath.Join(cfg.CertDir, "ca.crt"))
 	if err != nil {
 		log.Fatalf("[!] Error reading ca.crt: %v", err)
 	}
@@ -177,6 +184,144 @@ func startControlSocket(cfg MasterConfig) {
 	}
 }
 
+func sanitizeMinionID(id string) string {
+	clean := filepath.Base(strings.TrimSpace(id))
+	if clean == "." || clean == "/" || clean == ".." || strings.Contains(clean, "..") {
+		return ""
+	}
+	return clean
+}
+
+func signCSR(cfg MasterConfig, csrPEM []byte, minionID string) ([]byte, error) {
+	blockCSR, _ := pem.Decode(csrPEM)
+	if blockCSR == nil {
+		return nil, fmt.Errorf("invalid CSR PEM")
+	}
+	csr, err := x509.ParseCertificateRequest(blockCSR.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse CSR: %v", err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("invalid CSR signature: %v", err)
+	}
+
+	caCertBytes, err := os.ReadFile(filepath.Join(cfg.CertDir, "ca.crt"))
+	if err != nil {
+		return nil, err
+	}
+	caKeyBytes, err := os.ReadFile(filepath.Join(cfg.CertDir, "ca.key"))
+	if err != nil {
+		return nil, err
+	}
+
+	blockCAKey, _ := pem.Decode(caKeyBytes)
+	caPrivKey, err := x509.ParsePKCS1PrivateKey(blockCAKey.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	blockCACert, _ := pem.Decode(caCertBytes)
+	caCert, err := x509.ParseCertificate(blockCACert.Bytes)
+	if err != nil {
+		return nil, err
+	}
+
+	clientTemplate := x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: minionID},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+
+	clientBytes, err := x509.CreateCertificate(rand.Reader, &clientTemplate, caCert, csr.PublicKey, caPrivKey)
+	if err != nil {
+		return nil, err
+	}
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientBytes}), nil
+}
+
+func handleKeyCommand(cfg MasterConfig, req CommandRequest) CommandResponse {
+	pendingDir := filepath.Join(cfg.CertDir, "pending")
+	acceptedDir := filepath.Join(cfg.CertDir, "accepted")
+	os.MkdirAll(pendingDir, 0755)
+	os.MkdirAll(acceptedDir, 0755)
+
+	switch req.Function {
+	case "key.list":
+		var out strings.Builder
+		out.WriteString("Accepted Keys:\n")
+		if entries, err := os.ReadDir(acceptedDir); err == nil {
+			count := 0
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".crt") {
+					out.WriteString("  " + strings.TrimSuffix(e.Name(), ".crt") + "\n")
+					count++
+				}
+			}
+			if count == 0 {
+				out.WriteString("  (none)\n")
+			}
+		}
+
+		out.WriteString("Pending Keys:\n")
+		if entries, err := os.ReadDir(pendingDir); err == nil {
+			count := 0
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), ".csr") {
+					out.WriteString("  " + strings.TrimSuffix(e.Name(), ".csr") + "\n")
+					count++
+				}
+			}
+			if count == 0 {
+				out.WriteString("  (none)\n")
+			}
+		}
+
+		return CommandResponse{MinionID: "master", Output: strings.TrimSpace(out.String())}
+
+	case "key.accept":
+		id := sanitizeMinionID(req.Arg)
+		if id == "" {
+			return CommandResponse{MinionID: "master", Error: "key.accept requires a valid minion_id"}
+		}
+		csrPath := filepath.Join(pendingDir, id+".csr")
+		csrPEM, err := os.ReadFile(csrPath)
+		if err != nil {
+			return CommandResponse{MinionID: "master", Error: fmt.Sprintf("No pending CSR found for '%s'", id)}
+		}
+
+		certPEM, err := signCSR(cfg, csrPEM, id)
+		if err != nil {
+			return CommandResponse{MinionID: "master", Error: fmt.Sprintf("Failed to sign CSR for '%s': %v", id, err)}
+		}
+
+		if err := os.WriteFile(filepath.Join(acceptedDir, id+".crt"), certPEM, 0644); err != nil {
+			return CommandResponse{MinionID: "master", Error: err.Error()}
+		}
+		os.Remove(csrPath)
+		fmt.Printf("[+] Approved and signed CSR for minion [%s]\n", id)
+		return CommandResponse{MinionID: "master", Output: fmt.Sprintf("Key for '%s' accepted and signed.", id)}
+
+	case "key.reject":
+		id := sanitizeMinionID(req.Arg)
+		if id == "" {
+			return CommandResponse{MinionID: "master", Error: "key.reject requires a valid minion_id"}
+		}
+		removedPending := os.Remove(filepath.Join(pendingDir, id+".csr")) == nil
+		removedAccepted := os.Remove(filepath.Join(acceptedDir, id+".crt")) == nil
+		if !removedPending && !removedAccepted {
+			return CommandResponse{MinionID: "master", Error: fmt.Sprintf("No pending or accepted key found for '%s'", id)}
+		}
+		fmt.Printf("[-] Rejected/removed key for minion [%s]\n", id)
+		return CommandResponse{MinionID: "master", Output: fmt.Sprintf("Key for '%s' rejected/removed.", id)}
+
+	default:
+		return CommandResponse{MinionID: "master", Error: "Unknown key command: " + req.Function}
+	}
+}
+
 func readStateTreeFile(stateTree, rawSource string) (string, error) {
 	cleanRel := filepath.Clean(strings.TrimPrefix(strings.TrimSpace(rawSource), "pepper://"))
 	if strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
@@ -190,29 +335,29 @@ func readStateTreeFile(stateTree, rawSource string) (string, error) {
 	return string(data), nil
 }
 
-func loadYAMLFlatMap(path string, target map[string]any) {
-	file, err := os.Open(path)
+func deepMergeMaps(dst, src map[string]any) {
+	for k, v := range src {
+		if srcMap, ok := v.(map[string]any); ok {
+			if dstMap, exists := dst[k].(map[string]any); exists {
+				deepMergeMaps(dstMap, srcMap)
+				continue
+			}
+		}
+		dst[k] = v
+	}
+}
+
+func loadYAMLFileIntoMap(path string, target map[string]any) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(parts[0])
-		v := strings.Trim(strings.TrimSpace(parts[1]), " \"'")
-		if k != "" {
-			target[k] = v
-		}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		fmt.Printf("[!] Warning: failed to parse pillar %s: %v\n", path, err)
+		return
 	}
+	deepMergeMaps(target, parsed)
 }
 
 func loadPillarForMinion(pillarRoots, minionID string, groups []string) map[string]any {
@@ -221,11 +366,11 @@ func loadPillarForMinion(pillarRoots, minionID string, groups []string) map[stri
 		"groups":    strings.Join(groups, ","),
 	}
 
-	loadYAMLFlatMap(filepath.Join(pillarRoots, "common.yaml"), data)
+	loadYAMLFileIntoMap(filepath.Join(pillarRoots, "common.yaml"), data)
 	for _, g := range groups {
-		loadYAMLFlatMap(filepath.Join(pillarRoots, g+".yaml"), data)
+		loadYAMLFileIntoMap(filepath.Join(pillarRoots, g+".yaml"), data)
 	}
-	loadYAMLFlatMap(filepath.Join(pillarRoots, minionID+".yaml"), data)
+	loadYAMLFileIntoMap(filepath.Join(pillarRoots, minionID+".yaml"), data)
 
 	return data
 }
@@ -242,36 +387,38 @@ func renderTemplate(raw string, data map[string]any) (string, error) {
 	return buf.String(), nil
 }
 
-func parseTopPPS(content, minionID string, groups []string) []string {
-	var matchedStates []string
-	seen := make(map[string]bool)
+func parseTopPPS(content, minionID string, groups []string) ([]string, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &root); err != nil {
+		return nil, fmt.Errorf("invalid top.pps YAML: %v", err)
+	}
+	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+		return nil, nil
+	}
 
 	groupSet := make(map[string]bool)
 	for _, g := range groups {
 		groupSet[g] = true
 	}
 
-	currentMatches := false
-	for _, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	var matchedStates []string
+	seen := make(map[string]bool)
+	mapping := root.Content[0]
+
+	for i := 0; i < len(mapping.Content)-1; i += 2 {
+		target := mapping.Content[i].Value
+		valNode := mapping.Content[i+1]
+
+		matches := target == "*" || target == minionID
+		if !matches && strings.HasPrefix(target, "@") {
+			matches = groupSet[strings.TrimPrefix(target, "@")]
+		}
+		if !matches || valNode.Kind != yaml.SequenceNode {
 			continue
 		}
 
-		if !strings.HasPrefix(trimmed, "-") && strings.HasSuffix(trimmed, ":") {
-			target := strings.Trim(strings.TrimSuffix(trimmed, ":"), " \"'")
-			if target == "*" || target == minionID {
-				currentMatches = true
-			} else if strings.HasPrefix(target, "@") {
-				currentMatches = groupSet[strings.TrimPrefix(target, "@")]
-			} else {
-				currentMatches = false
-			}
-			continue
-		}
-
-		if strings.HasPrefix(trimmed, "-") && currentMatches {
-			stateName := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "-")), " \"'")
+		for _, item := range valNode.Content {
+			stateName := strings.TrimSpace(item.Value)
 			if stateName != "" && !seen[stateName] {
 				matchedStates = append(matchedStates, stateName)
 				seen[stateName] = true
@@ -279,7 +426,50 @@ func parseTopPPS(content, minionID string, groups []string) []string {
 		}
 	}
 
-	return matchedStates
+	return matchedStates, nil
+}
+
+func parsePPSManifest(content string) ([]StateStep, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &root); err != nil {
+		return nil, fmt.Errorf("invalid .pps YAML: %v", err)
+	}
+	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+		return nil, nil
+	}
+
+	var steps []StateStep
+	topMap := root.Content[0]
+
+	for i := 0; i < len(topMap.Content)-1; i += 2 {
+		stateBlock := topMap.Content[i+1]
+		if stateBlock.Kind != yaml.MappingNode {
+			continue
+		}
+
+		for j := 0; j < len(stateBlock.Content)-1; j += 2 {
+			funcName := stateBlock.Content[j].Value
+			argsSeq := stateBlock.Content[j+1]
+
+			args := make(map[string]string)
+			if argsSeq.Kind == yaml.SequenceNode {
+				for _, item := range argsSeq.Content {
+					if item.Kind == yaml.MappingNode && len(item.Content) >= 2 {
+						k := item.Content[0].Value
+						v := item.Content[1].Value
+						args[k] = v
+					}
+				}
+			}
+
+			steps = append(steps, StateStep{
+				Function: funcName,
+				Args:     args,
+			})
+		}
+	}
+
+	return steps, nil
 }
 
 func buildStateSteps(cfg MasterConfig, minionID string, groups []string, stateArg string) ([]StateStep, error) {
@@ -291,7 +481,11 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, stateAr
 	} else {
 		topPath := filepath.Join(cfg.StateTree, "top.pps")
 		if topBytes, err := os.ReadFile(topPath); err == nil {
-			stateNames = parseTopPPS(string(topBytes), minionID, groups)
+			var err error
+			stateNames, err = parseTopPPS(string(topBytes), minionID, groups)
+			if err != nil {
+				return nil, err
+			}
 			if len(stateNames) == 0 {
 				return nil, nil
 			}
@@ -313,7 +507,11 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, stateAr
 			return nil, fmt.Errorf("failed to render state %s: %v", stateName, err)
 		}
 
-		parsedSteps := parsePPSManifest(renderedPPS)
+		parsedSteps, err := parsePPSManifest(renderedPPS)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse state %s: %v", stateName, err)
+		}
+
 		for _, step := range parsedSteps {
 			stepArgs := make(map[string]string, len(step.Args))
 			for k, v := range step.Args {
@@ -350,6 +548,12 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 
 	var req CommandRequest
 	if err := json.NewDecoder(cliConn).Decode(&req); err != nil {
+		return
+	}
+
+	if strings.HasPrefix(req.Function, "key.") {
+		resp := handleKeyCommand(cfg, req)
+		json.NewEncoder(cliConn).Encode([]CommandResponse{resp})
 		return
 	}
 
@@ -500,48 +704,6 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	json.NewEncoder(cliConn).Encode(results)
 }
 
-func parsePPSManifest(content string) []StateStep {
-	var steps []StateStep
-	lines := strings.Split(content, "\n")
-
-	var currentFunc string
-	var currentArgs map[string]string
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-
-		if !strings.HasPrefix(trimmed, "-") && strings.HasSuffix(trimmed, ":") {
-			potentialFunc := strings.TrimSuffix(trimmed, ":")
-			if strings.Contains(potentialFunc, ".") {
-				if currentFunc != "" {
-					steps = append(steps, StateStep{Function: currentFunc, Args: currentArgs})
-				}
-				currentFunc = potentialFunc
-				currentArgs = make(map[string]string)
-			}
-			continue
-		}
-
-		if strings.HasPrefix(trimmed, "-") && currentFunc != "" {
-			parts := strings.SplitN(strings.TrimPrefix(trimmed, "-"), ":", 2)
-			if len(parts) == 2 {
-				k := strings.TrimSpace(parts[0])
-				v := strings.Trim(strings.TrimSpace(parts[1]), " \"'")
-				currentArgs[k] = v
-			}
-		}
-	}
-
-	if currentFunc != "" {
-		steps = append(steps, StateStep{Function: currentFunc, Args: currentArgs})
-	}
-
-	return steps
-}
-
 func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	remoteAddr := conn.RemoteAddr().String()
 	reader := bufio.NewReader(conn)
@@ -554,7 +716,6 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 
 	cleanLine := strings.TrimSpace(line)
 
-	// Petición de pepper-call: el Master resuelve top.pps, Pillars, templates y archivos source:
 	if strings.HasPrefix(cleanLine, "FETCH_PLAN:") {
 		defer conn.Close()
 		payload := strings.TrimPrefix(cleanLine, "FETCH_PLAN:")
@@ -651,61 +812,42 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 }
 
 func loadMasterConfig(path string) (MasterConfig, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		altPath := "/opt/pepper/pepper-master.yaml"
-		file, err = os.Open(altPath)
-		if err != nil {
-			return MasterConfig{}, fmt.Errorf("config file not found at '%s' or '%s': %v", path, altPath, err)
-		}
-	}
-	defer file.Close()
-
 	cfg := MasterConfig{
 		MasterHost:  "0.0.0.0",
 		MasterPort:  9000,
 		EnrollPort:  9001,
+		CertDir:     "/opt/pepper/certs",
 		StateTree:   "/opt/pepper/states",
 		PillarRoots: "/opt/pepper/pillars",
 	}
 
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	data, err := os.ReadFile(path)
+	if err != nil {
+		altPath := "/opt/pepper/pepper-master.yaml"
+		data, err = os.ReadFile(altPath)
+		if err != nil {
+			return cfg, fmt.Errorf("config file not found at '%s' or '%s': %v", path, altPath, err)
 		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(parts[0])
-		val := strings.Trim(strings.TrimSpace(parts[1]), " \"'")
+	}
 
-		switch key {
-		case "master_host":
-			cfg.MasterHost = val
-		case "master_port":
-			fmt.Sscanf(val, "%d", &cfg.MasterPort)
-		case "enroll_port":
-			fmt.Sscanf(val, "%d", &cfg.EnrollPort)
-		case "state_tree":
-			cfg.StateTree = val
-		case "pillar_roots":
-			cfg.PillarRoots = val
-		}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("error parsing master YAML: %v", err)
 	}
 	return cfg, nil
 }
 
-func setupMasterPKI(masterHost string) error {
-	if err := os.MkdirAll(certDir, 0755); err != nil {
+func setupMasterPKI(cfg MasterConfig) error {
+	if err := os.MkdirAll(filepath.Join(cfg.CertDir, "pending"), 0755); err != nil {
 		return err
 	}
-	caCertPath := filepath.Join(certDir, "ca.crt")
-	caKeyPath := filepath.Join(certDir, "ca.key")
-	serverCertPath := filepath.Join(certDir, "server.crt")
-	serverKeyPath := filepath.Join(certDir, "server.key")
+	if err := os.MkdirAll(filepath.Join(cfg.CertDir, "accepted"), 0755); err != nil {
+		return err
+	}
+
+	caCertPath := filepath.Join(cfg.CertDir, "ca.crt")
+	caKeyPath := filepath.Join(cfg.CertDir, "ca.key")
+	serverCertPath := filepath.Join(cfg.CertDir, "server.crt")
+	serverKeyPath := filepath.Join(cfg.CertDir, "server.key")
 
 	if _, err := os.Stat(caCertPath); err == nil {
 		if _, err := os.Stat(serverCertPath); err == nil {
@@ -741,6 +883,24 @@ func setupMasterPKI(masterHost string) error {
 		return err
 	}
 
+	dnsNames := []string{"localhost", "pepper-master"}
+	ipAddrs := []net.IP{net.ParseIP("127.0.0.1")}
+
+	if cfg.MasterHost != "" && cfg.MasterHost != "0.0.0.0" {
+		if ip := net.ParseIP(cfg.MasterHost); ip != nil {
+			ipAddrs = append(ipAddrs, ip)
+		} else {
+			dnsNames = append(dnsNames, cfg.MasterHost)
+		}
+	}
+	for _, san := range cfg.CertSANs {
+		if ip := net.ParseIP(san); ip != nil {
+			ipAddrs = append(ipAddrs, ip)
+		} else if san != "" {
+			dnsNames = append(dnsNames, san)
+		}
+	}
+
 	serverTemplate := x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "pepper-master"},
@@ -748,8 +908,8 @@ func setupMasterPKI(masterHost string) error {
 		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost", "pepper-master", "head.age.com", masterHost},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("192.168.0.251"), net.ParseIP(masterHost)},
+		DNSNames:     dnsNames,
+		IPAddresses:  ipAddrs,
 	}
 
 	serverBytes, err := x509.CreateCertificate(rand.Reader, &serverTemplate, &caTemplate, &serverPrivKey.PublicKey, caPrivKey)
@@ -762,42 +922,75 @@ func setupMasterPKI(masterHost string) error {
 	return nil
 }
 
-func handleEnrollmentHTTP(w http.ResponseWriter, r *http.Request) {
-	minionID := r.URL.Query().Get("minion_id")
+func handleEnrollmentHTTP(w http.ResponseWriter, r *http.Request, cfg MasterConfig) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST method required with CSR body", http.StatusMethodNotAllowed)
+		return
+	}
+
+	minionID := sanitizeMinionID(r.URL.Query().Get("minion_id"))
 	if minionID == "" {
-		minionID = "pepper-minion"
+		http.Error(w, "invalid or missing minion_id", http.StatusBadRequest)
+		return
 	}
 
-	caCertBytes, _ := os.ReadFile(filepath.Join(certDir, "ca.crt"))
-	caKeyBytes, _ := os.ReadFile(filepath.Join(certDir, "ca.key"))
-
-	blockCA, _ := pem.Decode(caKeyBytes)
-	caPrivKey, _ := x509.ParsePKCS1PrivateKey(blockCA.Bytes)
-	blockCert, _ := pem.Decode(caCertBytes)
-	caCert, _ := x509.ParseCertificate(blockCert.Bytes)
-
-	clientPrivKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-	clientTemplate := x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: minionID},
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	caCertBytes, err := os.ReadFile(filepath.Join(cfg.CertDir, "ca.crt"))
+	if err != nil {
+		http.Error(w, "CA not initialized", http.StatusInternalServerError)
+		return
 	}
-
-	clientBytes, _ := x509.CreateCertificate(rand.Reader, &clientTemplate, caCert, &clientPrivKey.PublicKey, caPrivKey)
 
 	type EnrollResponse struct {
 		CA   string `json:"ca"`
 		Cert string `json:"cert"`
-		Key  string `json:"key"`
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(EnrollResponse{
-		CA:   string(caCertBytes),
-		Cert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientBytes})),
-		Key:  string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(clientPrivKey)})),
-	})
+	// 1. Si el admin ya aprobó este minion con 'pepper key accept', entregamos su cert
+	acceptedPath := filepath.Join(cfg.CertDir, "accepted", minionID+".crt")
+	if certBytes, err := os.ReadFile(acceptedPath); err == nil {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(EnrollResponse{
+			CA:   string(caCertBytes),
+			Cert: string(certBytes),
+		})
+		return
+	}
+
+	csrPEM, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if err != nil || len(csrPEM) == 0 {
+		http.Error(w, "missing CSR in request body", http.StatusBadRequest)
+		return
+	}
+
+	// 2. Modo automático: si hay enroll_token configurado y coincide, firmamos al instante
+	providedToken := r.Header.Get("X-Pepper-Token")
+	if cfg.EnrollToken != "" && providedToken == cfg.EnrollToken {
+		certPEM, err := signCSR(cfg, csrPEM, minionID)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid CSR: %v", err), http.StatusBadRequest)
+			return
+		}
+		os.WriteFile(acceptedPath, certPEM, 0644)
+		fmt.Printf("[+] Auto-enrolled minion [%s] via valid token\n", minionID)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(EnrollResponse{
+			CA:   string(caCertBytes),
+			Cert: string(certPEM),
+		})
+		return
+	}
+
+	// 3. Modo manual: guardamos el CSR en pending/ y respondemos 202 Accepted
+	pendingPath := filepath.Join(cfg.CertDir, "pending", minionID+".csr")
+	if _, err := os.Stat(pendingPath); os.IsNotExist(err) {
+		if err := os.WriteFile(pendingPath, csrPEM, 0644); err != nil {
+			http.Error(w, "failed to store pending CSR", http.StatusInternalServerError)
+			return
+		}
+		fmt.Printf("[*] New CSR from [%s] queued in pending. Run: pepper key accept %s\n", minionID, minionID)
+	}
+
+	w.WriteHeader(http.StatusAccepted)
+	w.Write([]byte("Enrollment pending admin approval"))
 }

@@ -1,0 +1,58 @@
+# ==============================================================================
+# Pepper Master Configuration (v1.1.0)
+# Copy this file to /opt/pepper/pepper-master.yaml (or keep it next to the binary)
+# ==============================================================================
+
+# Network interface to bind to.
+# Use "0.0.0.0" to listen on all interfaces, or a specific IP to restrict access.
+# Default: "0.0.0.0"
+master_host: "0.0.0.0"
+
+# TCP port for persistent mTLS 1.3 communication with Minions and pepper-call.
+# Make sure this port is reachable from your managed nodes.
+# Default: 9000
+master_port: 9000
+
+# HTTP port for initial CSR (Certificate Signing Request) enrollment.
+# Minions POST their public CSR here to request a signed client certificate.
+# Private keys never leave the minion.
+# Default: 9001
+enroll_port: 9001
+
+# Optional shared secret for zero-touch auto-enrollment.
+# - Leave empty ("") for strict manual approval (recommended for most setups):
+#   Incoming CSRs are queued in <cert_dir>/pending/ until approved via:
+#   `pepper key accept <minion_id>`
+# - Set a strong random string to automatically sign CSRs from minions that
+#   present a matching `enroll_token` header.
+enroll_token: ""
+
+# Directory where the Master stores its auto-generated Root CA, server
+# certificates, pending CSRs (<cert_dir>/pending), and signed minion certs
+# (<cert_dir>/accepted).
+# Default: "/opt/pepper/certs"
+cert_dir: "/opt/pepper/certs"
+
+# Root directory for Pepper state manifests (.pps files), top.pps, and
+# static/template files referenced by `file.managed` (pepper://...).
+# Default: "/opt/pepper/states"
+state_tree: "/opt/pepper/states"
+
+# Root directory for YAML Pillar data (variables injected into templates).
+# Pillars are deep-merged in order of precedence:
+#   1. common.yaml
+#   2. <group>.yaml (for each group assigned to the minion)
+#   3. <minion_id>.yaml (highest priority)
+# Default: "/opt/pepper/pillars"
+pillar_roots: "/opt/pepper/pillars"
+
+# Subject Alternative Names (SANs) embedded in the Master's TLS certificate.
+# Modern TLS (and Go) strictly validates the hostname or IP the minion connects
+# to against this list. Add every DNS name and IP address minions will use to
+# reach this Master ("localhost", "pepper-master", and "127.0.0.1" are always
+# included automatically).
+# Note: If you modify this list later, delete server.crt and server.key and
+# restart pepper-master so the certificate is regenerated.
+cert_sans:
+  - "pepper-master.example.com"
+  - "192.168.1.10"

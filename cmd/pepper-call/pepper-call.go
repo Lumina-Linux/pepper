@@ -13,18 +13,20 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 const defaultConfigPath = "pepper-minion.yaml"
 
 type MinionConfig struct {
-	MasterHost string
-	MasterPort int
-	MinionID   string
-	Groups     []string
-	CertDir    string
+	MasterHost string   `yaml:"master_host"`
+	MasterPort int      `yaml:"master_port"`
+	MinionID   string   `yaml:"minion_id"`
+	Groups     []string `yaml:"groups"`
+	CertDir    string   `yaml:"cert_dir"`
 }
 
 type CommandRequest struct {
@@ -233,61 +235,16 @@ func loadMinionConfig(path string) MinionConfig {
 		CertDir:    "/opt/pepper/certs",
 	}
 
-	file, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		altPath := "/opt/pepper/pepper-minion.yaml"
-		file, err = os.Open(altPath)
+		data, err = os.ReadFile(altPath)
 		if err != nil {
 			return cfg
 		}
 	}
-	defer file.Close()
 
-	inGroups := false
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		if strings.HasPrefix(line, "-") && inGroups {
-			group := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "-")), " \"'")
-			if group != "" {
-				cfg.Groups = append(cfg.Groups, group)
-			}
-			continue
-		}
-
-		inGroups = false
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		key := strings.TrimSpace(parts[0])
-		val := strings.Trim(strings.TrimSpace(parts[1]), " \"'")
-
-		switch key {
-		case "master_host":
-			if val != "" {
-				cfg.MasterHost = val
-			}
-		case "master_port":
-			fmt.Sscanf(val, "%d", &cfg.MasterPort)
-		case "minion_id":
-			if val != "" {
-				cfg.MinionID = val
-			}
-		case "cert_dir":
-			if val != "" {
-				cfg.CertDir = val
-			}
-		case "groups":
-			inGroups = true
-		}
-	}
-
+	_ = yaml.Unmarshal(data, &cfg)
 	return cfg
 }
 

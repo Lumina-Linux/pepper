@@ -1,7 +1,0 @@
-master_host: "head.age.com"
-enroll_url: "http://head.age.com:9001/enroll"
-master_port: 9000
-minion_id: "infra"
-groups:
-  - "infra"
-  - "debian"

@@ -1,5 +1,0 @@
-master_host: "0.0.0.0"
-master_port: 9000
-enroll_port: 9001
-state_tree: "/opt/pepper/states"
-pillar_roots: "/opt/pepper/pillars"
