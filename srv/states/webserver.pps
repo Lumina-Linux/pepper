@@ -1,18 +1,22 @@
-# Paso 1: Asegurar actualización del sistema
-pkg.uptodate: true
+# Example Pepper state manifest (.pps)
+# Uses Pillar values from srv/pillars/webserver.yaml ({{ .env }}, {{ .workers }})
+# and built-in {{ .minion_id }}.
 
-# ---
+install_nginx:
+  pkg.installed:
+    - pkgs:
+        - nginx
 
-# Paso 2: Desplegar archivo de configuración
-file.managed: C:/tmp/pepper-multios-test.conf
----
-# Configuración generada por Pepper para pruebas
-server_mode = {{ pillar.env }}
-worker_processes = {{ pillar.workers }}
-nodo_activo = {{ grains.hostname }}
+deploy_webserver_config:
+  file.managed:
+    - name: /etc/nginx/conf.d/pepper.conf
+    - mode: "0644"
+    - content: |
+        # Managed by Pepper for {{ .minion_id }}
+        # env = {{ .env }}
+        # worker_processes = {{ .workers }}
 
-# ---
-
-# Paso 3: Asegurar que el servicio corra
-service.running: Spooler
-enable: true
+ensure_nginx_running:
+  service.running:
+    - name: nginx
+    - watch: /etc/nginx/conf.d/pepper.conf

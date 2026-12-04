@@ -15,6 +15,7 @@ pepper-call
 # Real configs (keep only .example in repo)
 pepper-master.yaml
 pepper-minion.yaml
+groups.yaml
 
 # PKI & Secrets
 certs/

@@ -1,0 +1,541 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"pepper/internal/protocol"
+)
+
+func generateTestCSR(t *testing.T, cn string) (*rsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: cn},
+	}, key)
+	if err != nil {
+		t.Fatalf("CreateCertificateRequest: %v", err)
+	}
+	return key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrBytes})
+}
+
+func TestSetupMasterPKIPreservesCAOnServerCertRegeneration(t *testing.T) {
+	certDir := t.TempDir()
+	cfg := MasterConfig{
+		MasterHost: "127.0.0.1",
+		CertDir:    certDir,
+		CertSANs:   []string{"master.local"},
+	}
+
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("initial setupMasterPKI failed: %v", err)
+	}
+
+	caBefore, err := os.ReadFile(filepath.Join(certDir, "ca.crt"))
+	if err != nil {
+		t.Fatalf("read ca.crt: %v", err)
+	}
+	srvBefore, err := os.ReadFile(filepath.Join(certDir, "server.crt"))
+	if err != nil {
+		t.Fatalf("read server.crt: %v", err)
+	}
+
+	// Simulate admin updating cert_sans and deleting server.crt/server.key
+	_ = os.Remove(filepath.Join(certDir, "server.crt"))
+	_ = os.Remove(filepath.Join(certDir, "server.key"))
+	cfg.CertSANs = []string{"master.local", "master2.local"}
+
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("second setupMasterPKI failed: %v", err)
+	}
+
+	caAfter, err := os.ReadFile(filepath.Join(certDir, "ca.crt"))
+	if err != nil {
+		t.Fatalf("read ca.crt after: %v", err)
+	}
+	srvAfter, err := os.ReadFile(filepath.Join(certDir, "server.crt"))
+	if err != nil {
+		t.Fatalf("read server.crt after: %v", err)
+	}
+
+	if !bytes.Equal(caBefore, caAfter) {
+		t.Fatal("Root CA was overwritten when only server.crt/server.key were removed!")
+	}
+	if bytes.Equal(srvBefore, srvAfter) {
+		t.Fatal("server.crt was not regenerated after deletion")
+	}
+
+	// Verify the new server cert includes the updated SAN and chains to the original CA
+	block, _ := pem.Decode(srvAfter)
+	srvCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse new server cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caBefore)
+	if _, err := srvCert.Verify(x509.VerifyOptions{DNSName: "master2.local", Roots: pool}); err != nil {
+		t.Fatalf("new server cert failed verification against original CA: %v", err)
+	}
+}
+
+func TestResolveGroupsForMinion(t *testing.T) {
+	tmp := t.TempDir()
+	groupsPath := filepath.Join(tmp, "groups.yaml")
+	err := os.WriteFile(groupsPath, []byte(`
+webservers:
+  - "web-*"
+infra:
+  - infra-01
+"../escape":
+  - web-01
+`), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := MasterConfig{
+		GroupsFile: groupsPath,
+		Nodegroups: map[string][]string{
+			"linux": {"*"},
+		},
+	}
+
+	got := resolveGroupsForMinion(cfg, "web-01")
+	want := []string{"linux", "webservers"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("resolveGroupsForMinion(web-01) = %v, want %v", got, want)
+	}
+
+	gotInfra := resolveGroupsForMinion(cfg, "infra-01")
+	wantInfra := []string{"infra", "linux"}
+	if !reflect.DeepEqual(gotInfra, wantInfra) {
+		t.Fatalf("resolveGroupsForMinion(infra-01) = %v, want %v", gotInfra, wantInfra)
+	}
+}
+
+func TestLoadPillarPrecedenceAndTraversalBlocked(t *testing.T) {
+	tmp := t.TempDir()
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(filepath.Join(pillarDir, "groups"), 0755)
+	_ = os.MkdirAll(filepath.Join(pillarDir, "minions"), 0755)
+
+	// Secret outside pillar_roots
+	_ = os.WriteFile(filepath.Join(tmp, "secret.yaml"), []byte("leaked: true\n"), 0644)
+	_ = os.WriteFile(filepath.Join(pillarDir, "common.yaml"), []byte("env: base\nworkers: 1\n"), 0644)
+	_ = os.WriteFile(filepath.Join(pillarDir, "groups", "web.yaml"), []byte("env: staging\nworkers: 4\n"), 0644)
+	_ = os.WriteFile(filepath.Join(pillarDir, "legacygrp.yaml"), []byte("legacy: yes\n"), 0644)
+	_ = os.WriteFile(filepath.Join(pillarDir, "minions", "web-01.yaml"), []byte("env: prod\n"), 0644)
+
+	data := loadPillarForMinion(pillarDir, "web-01", []string{"web", "legacygrp", "../secret"})
+
+	if data["env"] != "prod" {
+		t.Fatalf("expected env=prod (minion precedence), got %v", data["env"])
+	}
+	if data["workers"] != 4 {
+		t.Fatalf("expected workers=4 (group precedence), got %v", data["workers"])
+	}
+	if data["legacy"] != true && data["legacy"] != "yes" {
+		t.Fatalf("expected flat fallback group pillar to load, got %v", data["legacy"])
+	}
+	if _, leaked := data["leaked"]; leaked {
+		t.Fatal("path traversal group leaked YAML outside pillar_roots!")
+	}
+}
+
+func TestBuildStateStepsSecurityAndBinaryFiles(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	// Outside file that traversal must never read
+	_ = os.WriteFile(filepath.Join(tmp, "outside.pps"), []byte("evil:\n  cmd.run:\n    - name: id\n"), 0644)
+	_ = os.WriteFile(filepath.Join(tmp, "outside.txt"), []byte("top-secret"), 0644)
+
+	// Valid binary file inside stateDir
+	binData := []byte{0x00, 0xff, 0xfe, 0x42}
+	_ = os.WriteFile(filepath.Join(stateDir, "logo.bin"), binData, 0644)
+
+	_ = os.WriteFile(filepath.Join(stateDir, "app.pps"), []byte(`
+deploy_bin:
+  file.managed:
+    - name: /tmp/logo.bin
+    - source: pepper://logo.bin
+`), 0644)
+
+	_ = os.WriteFile(filepath.Join(stateDir, "badsource.pps"), []byte(`
+steal:
+  file.managed:
+    - name: /tmp/stolen
+    - source: pepper://../outside.txt
+`), 0644)
+
+	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
+
+	// Path traversal in stateArg must be rejected
+	if _, err := buildStateSteps(cfg, "web-01", nil, "../outside"); err == nil {
+		t.Fatal("expected error for path traversal in stateArg")
+	}
+
+	// Path traversal in file.managed source must be rejected
+	if _, err := buildStateSteps(cfg, "web-01", nil, "badsource"); err == nil {
+		t.Fatal("expected error for path traversal in file.managed source")
+	}
+
+	// Binary source file must be base64-encoded without corruption
+	steps, err := buildStateSteps(cfg, "web-01", nil, "app")
+	if err != nil {
+		t.Fatalf("buildStateSteps(app) failed: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Args["encoding"] != "base64" {
+		t.Fatalf("expected base64 encoding for binary file, got %+v", steps)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(steps[0].Args["content"])
+	if err != nil || !bytes.Equal(decoded, binData) {
+		t.Fatalf("binary payload mismatch: %x vs %x", decoded, binData)
+	}
+}
+
+func TestParseAndBuildMultiFileWatch(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	manifest := `
+nginx_main:
+  file.managed:
+    - name: /etc/nginx/nginx.conf
+    - content: "worker_processes auto;\n"
+
+nginx_site:
+  file.managed:
+    - name: /etc/nginx/conf.d/app.conf
+    - content: "server {}\n"
+
+reload_plain_list:
+  service.running:
+    - name: nginx
+    - watch:
+        - /etc/nginx/nginx.conf
+        - /etc/nginx/conf.d/app.conf
+
+reload_salt_style:
+  service.running:
+    - name: nginx
+    - watch:
+        - file: /etc/nginx/nginx.conf
+        - file: /etc/nginx/conf.d/app.conf
+        - pkg: nginx
+
+reload_single:
+  service.running:
+    - name: nginx
+    - watch: /etc/nginx/nginx.conf
+`
+	if err := os.WriteFile(filepath.Join(stateDir, "web.pps"), []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
+	steps, err := buildStateSteps(cfg, "web-01", nil, "web")
+	if err != nil {
+		t.Fatalf("buildStateSteps failed: %v", err)
+	}
+	if len(steps) != 5 {
+		t.Fatalf("expected 5 steps, got %d", len(steps))
+	}
+
+	wantPlain := []string{"/etc/nginx/nginx.conf", "/etc/nginx/conf.d/app.conf"}
+	if !reflect.DeepEqual(steps[2].Watch, wantPlain) {
+		t.Fatalf("plain list watch = %v, want %v", steps[2].Watch, wantPlain)
+	}
+
+	wantSalt := []string{"/etc/nginx/nginx.conf", "/etc/nginx/conf.d/app.conf", "nginx"}
+	if !reflect.DeepEqual(steps[3].Watch, wantSalt) {
+		t.Fatalf("salt-style watch = %v, want %v", steps[3].Watch, wantSalt)
+	}
+
+	wantSingle := []string{"/etc/nginx/nginx.conf"}
+	if !reflect.DeepEqual(steps[4].Watch, wantSingle) {
+		t.Fatalf("single watch = %v, want %v", steps[4].Watch, wantSingle)
+	}
+
+	// Verify reload triggers when only the second file changes
+	changes := map[string]string{"/etc/nginx/conf.d/app.conf": "updated"}
+	if !protocol.MatchesWatch(steps[2], changes) {
+		t.Fatal("expected plain list watch to trigger on second file")
+	}
+	if !protocol.MatchesWatch(steps[3], changes) {
+		t.Fatal("expected salt-style watch to trigger on second file")
+	}
+	if protocol.MatchesWatch(steps[4], changes) {
+		t.Fatal("expected single watch for nginx.conf NOT to trigger when only app.conf changed")
+	}
+}
+
+func TestHandleEnrollmentHTTPValidationAndKeyBinding(t *testing.T) {
+	certDir := t.TempDir()
+	cfg := MasterConfig{
+		MasterHost: "127.0.0.1",
+		CertDir:    certDir,
+	}
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("setupMasterPKI: %v", err)
+	}
+
+	// 1. Garbage body must be rejected (400) and NOT written to pending/
+	reqBad := httptest.NewRequest(http.MethodPost, "/enroll?minion_id=web-01", strings.NewReader("not-a-csr"))
+	recBad := httptest.NewRecorder()
+	handleEnrollmentHTTP(recBad, reqBad, cfg)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for garbage CSR, got %d", recBad.Code)
+	}
+	if _, err := os.Stat(filepath.Join(certDir, "pending", "web-01.csr")); !os.IsNotExist(err) {
+		t.Fatal("garbage CSR must not be stored in pending/")
+	}
+
+	// 2. Valid CSR queued in pending (202)
+	_, csr1 := generateTestCSR(t, "web-01")
+	reqPending := httptest.NewRequest(http.MethodPost, "/enroll?minion_id=web-01", bytes.NewReader(csr1))
+	recPending := httptest.NewRecorder()
+	handleEnrollmentHTTP(recPending, reqPending, cfg)
+	if recPending.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid manual CSR, got %d", recPending.Code)
+	}
+
+	// 3. Approve via key.accept
+	accResp := handleKeyCommand(cfg, protocol.CommandRequest{Function: "key.accept", Arg: "web-01"})
+	if accResp.Error != "" {
+		t.Fatalf("key.accept failed: %s", accResp.Error)
+	}
+
+	// 4. Legitimate minion polling with its own CSR gets 200 + cert
+	reqLegit := httptest.NewRequest(http.MethodPost, "/enroll?minion_id=web-01", bytes.NewReader(csr1))
+	recLegit := httptest.NewRecorder()
+	handleEnrollmentHTTP(recLegit, reqLegit, cfg)
+	if recLegit.Code != http.StatusOK {
+		t.Fatalf("expected 200 for approved minion with matching CSR, got %d (%s)", recLegit.Code, recLegit.Body.String())
+	}
+
+	// 5. Attacker polling with a different key for same minion_id gets 403 Forbidden
+	_, attackerCSR := generateTestCSR(t, "web-01")
+	reqAttacker := httptest.NewRequest(http.MethodPost, "/enroll?minion_id=web-01", bytes.NewReader(attackerCSR))
+	recAttacker := httptest.NewRecorder()
+	handleEnrollmentHTTP(recAttacker, reqAttacker, cfg)
+	if recAttacker.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when CSR pubkey mismatches accepted cert, got %d", recAttacker.Code)
+	}
+
+	// 6. key.finger prints Master CA and accepted key fingerprints
+	fingerResp := handleKeyCommand(cfg, protocol.CommandRequest{Function: "key.finger"})
+	if fingerResp.Error != "" {
+		t.Fatalf("key.finger failed: %s", fingerResp.Error)
+	}
+	if !strings.Contains(fingerResp.Output, "master.ca:") || !strings.Contains(fingerResp.Output, "web-01:") {
+		t.Fatalf("unexpected key.finger output:\n%s", fingerResp.Output)
+	}
+}
+
+func TestEnrollRateLimiter(t *testing.T) {
+	rl := newEnrollRateLimiter(3, time.Minute)
+	for i := 0; i < 3; i++ {
+		if !rl.allow("10.0.0.5") {
+			t.Fatalf("expected request %d to be allowed", i+1)
+		}
+	}
+	if rl.allow("10.0.0.5") {
+		t.Fatal("expected 4th request within window to be rate-limited")
+	}
+	if !rl.allow("10.0.0.6") {
+		t.Fatal("different IP should not be rate-limited")
+	}
+}
+
+func TestEndToEndMTLSRevocationReconnectAndConcurrency(t *testing.T) {
+	certDir := t.TempDir()
+	cfg := MasterConfig{
+		MasterHost: "127.0.0.1",
+		CertDir:    certDir,
+	}
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("setupMasterPKI: %v", err)
+	}
+
+	tlsCfg, err := buildMasterTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("buildMasterTLSConfig: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleMinionConnection(tls.Server(raw, tlsCfg), cfg)
+		}
+	}()
+
+	enrollKey := func(id string) tls.Certificate {
+		key, csrPEM := generateTestCSR(t, id)
+		certPEM, err := signCSR(cfg, csrPEM, id)
+		if err != nil {
+			t.Fatalf("signCSR: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(certDir, "accepted", id+".crt"), certPEM, 0644); err != nil {
+			t.Fatalf("write accepted cert: %v", err)
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("X509KeyPair: %v", err)
+		}
+		return pair
+	}
+
+	caBytes, _ := os.ReadFile(filepath.Join(certDir, "ca.crt"))
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caBytes)
+
+	dialMinion := func(pair tls.Certificate) (*tls.Conn, error) {
+		return tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+			Certificates: []tls.Certificate{pair},
+			RootCAs:      caPool,
+			ServerName:   "localhost",
+			MinVersion:   tls.VersionTLS13,
+		})
+	}
+
+	// --- Test A4: Old revoked cert must NOT work even after minion_id re-enrolls ---
+	certOld := enrollKey("node-a")
+	certNew := enrollKey("node-a") // overwrites accepted/node-a.crt with new cert
+
+	connOld, err := dialMinion(certOld)
+	if err == nil {
+		_, _ = connOld.Write([]byte("REGISTER:node-a|\n"))
+		_ = connOld.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		_, readErr := connOld.Read(buf)
+		_ = connOld.Close()
+		if readErr == nil {
+			t.Fatal("expected Master to close connection using old revoked certificate")
+		}
+	}
+
+	// --- Test A2: Reconnect must NOT allow closing old conn to delete new session ---
+	conn1, err := dialMinion(certNew)
+	if err != nil {
+		t.Fatalf("dial conn1: %v", err)
+	}
+	_, _ = conn1.Write([]byte("REGISTER:node-a|\n"))
+
+	// Wait for conn1 to register
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		minionsMutex.Lock()
+		_, ok := connectedMinions["node-a"]
+		minionsMutex.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	conn2, err := dialMinion(certNew)
+	if err != nil {
+		t.Fatalf("dial conn2: %v", err)
+	}
+	defer conn2.Close()
+	_, _ = conn2.Write([]byte("REGISTER:node-a|\n"))
+
+	// Wait briefly for conn2 to replace conn1 and conn1's defer to finish
+	time.Sleep(100 * time.Millisecond)
+	_ = conn1.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	minionsMutex.Lock()
+	activeSession := connectedMinions["node-a"]
+	minionsMutex.Unlock()
+	if activeSession == nil {
+		t.Fatal("reconnect race bug: closing old connection deleted new active session!")
+	}
+
+	// --- Test A1: Concurrent commands to same minion must not interleave or steal responses ---
+	go func() {
+		r := bufio.NewReader(conn2)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var req protocol.CommandRequest
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				continue
+			}
+			resp := protocol.CommandResponse{
+				MinionID: "node-a",
+				Output:   "echo:" + req.Arg,
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = conn2.Write(append(b, '\n'))
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			arg := fmt.Sprintf("req-%d", n)
+			resp, err := sendStepAndWait(activeSession, protocol.CommandRequest{
+				Target:   "node-a",
+				Function: "cmd.run",
+				Arg:      arg,
+			}, 5*time.Second)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if resp.Output != "echo:"+arg {
+				errCh <- fmt.Errorf("response mismatch: got %q, want %q", resp.Output, "echo:"+arg)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent command error: %v", err)
+	}
+}

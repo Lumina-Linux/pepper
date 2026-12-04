@@ -25,9 +25,16 @@ enroll_url: "http://pepper-master.example.com:9001/enroll"
 # - Set this to match the Master's `enroll_token` to enroll immediately.
 enroll_token: ""
 
+# Optional SHA-256 fingerprint of the Master's Root CA (equivalent to SaltStack's
+# `master_finger`). Run `pepper key finger` on the Master to obtain it.
+# - When set, the minion verifies ca.crt during enrollment and aborts on mismatch
+#   (prevents MITM attacks even over plain HTTP).
+# - Leave empty ("") for Trust-On-First-Use (TOFU) on trusted LANs.
+master_finger: ""
+
 # Unique identifier for this node.
 # Used for targeting (`pepper 'web-01' ...`), certificate CommonName, top.pps
-# matching, and host-specific Pillar files (<minion_id>.yaml).
+# matching, Master-side groups.yaml matching, and host-specific Pillar files.
 # If omitted, falls back to the system hostname.
 minion_id: "web-01"
 
@@ -37,9 +44,13 @@ minion_id: "web-01"
 # Default: "/opt/pepper/certs"
 cert_dir: "/opt/pepper/certs"
 
-# Logical groups this node belongs to.
-# Used for group targeting (`pepper '@webservers' ...`), top.pps state
-# assignment, and group-level Pillar files (<group>.yaml).
-groups:
-  - linux
-  - webservers
+# Optional log file path (appended alongside stdout).
+# Leave empty ("") for stdout-only logging (e.g. systemd/journalctl).
+log_file: "/var/log/pepper/minion.log"
+
+# Minimum log verbosity: debug, info, warn, error.
+# Default: "info"
+log_level: "info"
+
+# Note: Group membership (@webservers, etc.) is defined authoritatively on the
+# Master in groups.yaml (or `nodegroups` in pepper-master.yaml).

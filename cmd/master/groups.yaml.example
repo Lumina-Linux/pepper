@@ -1,0 +1,81 @@
+# ==============================================================================
+# Pepper Master Nodegroups Configuration (Master-Authoritative)
+# Copy this file to /opt/pepper/groups.yaml (or set a custom path via
+# `groups_file` in pepper-master.yaml).
+# ==============================================================================
+#
+# WHY GROUPS LIVE ON THE MASTER:
+#   Minion identity is authenticated cryptographically via the mTLS 1.3 client
+#   certificate CommonName (CN). Defining group membership on the Master ensures
+#   that a compromised node cannot self-assign itself into privileged groups
+#   (e.g. @critical or @databases) to steal Pillars or state configs.
+#
+# HOT RELOAD:
+#   The Master reads this file on every CLI command, state.apply, and FETCH_PLAN
+#   request. Changes take effect immediately — no Master restart or Minion
+#   reconnection is required.
+#
+# WHERE GROUPS ARE USED:
+#   1. CLI targeting:      `pepper '@webservers' test.ping`
+#                          `pepper '@critical' state.apply highstate --test`
+#   2. State top.pps:      Map `@group` targets to state manifests (.pps)
+#   3. YAML Pillars:       Deep-merged in deterministic order:
+#                            1) common.yaml
+#                            2) groups/<group>.yaml (or <group>.yaml)
+#                               — evaluated alphabetically if a node belongs to
+#                                 multiple groups
+#                            3) minions/<minion_id>.yaml (or <minion_id>.yaml)
+#                               — highest priority
+#   4. Template variable:  `{{ .groups }}` (comma-separated list of matched groups)
+#
+# MATCHING SYNTAX:
+#   Each key is a group name (alphanumeric, '.', '_', '-'; no '@' prefix here).
+#   Each value is a list of minion IDs or shell-style glob patterns (`path.Match`):
+#     - Exact ID:    web-01
+#     - Wildcard:    "web-*"          (wrap patterns starting with * or containing
+#                                      special YAML characters in quotes!)
+#     - Single char: "db-0?"
+#     - Char range:  "app-[1-3]"
+#
+# NOTE:
+#   If you also define inline `nodegroups:` in pepper-master.yaml, both sources
+#   are merged automatically.
+# ==============================================================================
+
+# --- By Role ------------------------------------------------------------------
+
+# Matches exact nodes and any future node named web-* (great for auto-enrolled hosts)
+webservers:
+  - web-01
+  - "web-*"
+
+# Matches backend-01, backend-02, etc.
+backend:
+  - backend
+  - "backend-*"
+
+# Core infrastructure services (DNS, reverse proxy, monitoring, etc.)
+infra:
+  - infra
+  - "infra-*"
+
+# --- By Operating System / Distro --------------------------------------------
+
+debian:
+  - infra
+  - backend
+  - "web-*"
+
+# --- By Criticality / Maintenance Tier ---------------------------------------
+# A single minion can belong to multiple groups at the same time.
+# For example, `infra` below belongs to @infra, @debian, and @critical.
+
+critical:
+  - infra
+  - backend
+
+# --- Catch-All Example --------------------------------------------------------
+# Uncomment if you want an explicit group matching every connected minion.
+#
+# all:
+#   - "*"

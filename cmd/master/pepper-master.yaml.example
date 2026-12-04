@@ -24,8 +24,27 @@ enroll_port: 9001
 #   Incoming CSRs are queued in <cert_dir>/pending/ until approved via:
 #   `pepper key accept <minion_id>`
 # - Set a strong random string to automatically sign CSRs from minions that
-#   present a matching `enroll_token` header.
+#   present a matching `enroll_token` header (enable `enroll_tls: true` below
+#   when using `enroll_token` so the secret is encrypted in transit).
 enroll_token: ""
+
+# Serve the CSR enrollment endpoint over HTTPS (TLS 1.3) using server.crt/server.key.
+# Recommended if you use `enroll_token`; optional for manual approval (where
+# `master_finger` in pepper-minion.yaml already prevents MITM attacks).
+# Default: false
+enroll_tls: false
+
+# Path to the local Unix control socket used by the `pepper` CLI.
+# Default: "/run/pepper/pepper.sock" (created with 0700 dir / 0600 socket)
+socket_path: "/run/pepper/pepper.sock"
+
+# Optional log file path (appended alongside stdout).
+# Leave empty ("") for stdout-only logging (e.g. systemd/journalctl).
+log_file: "/var/log/pepper/master.log"
+
+# Minimum log verbosity: debug, info, warn, error.
+# Default: "info"
+log_level: "info"
 
 # Directory where the Master stores its auto-generated Root CA, server
 # certificates, pending CSRs (<cert_dir>/pending), and signed minion certs
@@ -41,10 +60,21 @@ state_tree: "/opt/pepper/states"
 # Root directory for YAML Pillar data (variables injected into templates).
 # Pillars are deep-merged in order of precedence:
 #   1. common.yaml
-#   2. <group>.yaml (for each group assigned to the minion)
-#   3. <minion_id>.yaml (highest priority)
+#   2. groups/<group>.yaml (or <group>.yaml) for each Master-assigned group
+#   3. minions/<minion_id>.yaml (or <minion_id>.yaml) (highest priority)
 # Default: "/opt/pepper/pillars"
 pillar_roots: "/opt/pepper/pillars"
+
+# Optional path to a YAML file defining Master-authoritative nodegroups
+# (hot-reloaded on every command and state render without restarting Master).
+# Default: checks ./groups.yaml, then /opt/pepper/groups.yaml
+groups_file: "/opt/pepper/groups.yaml"
+
+# Optional inline nodegroups (merged with groups_file if both are used).
+# Supports exact minion IDs and glob patterns (e.g. "web-*").
+# nodegroups:
+#   webservers:
+#     - "web-*"
 
 # Subject Alternative Names (SANs) embedded in the Master's TLS certificate.
 # Modern TLS (and Go) strictly validates the hostname or IP the minion connects
@@ -52,7 +82,8 @@ pillar_roots: "/opt/pepper/pillars"
 # reach this Master ("localhost", "pepper-master", and "127.0.0.1" are always
 # included automatically).
 # Note: If you modify this list later, delete server.crt and server.key and
-# restart pepper-master so the certificate is regenerated.
+# restart pepper-master so the server certificate is regenerated (ca.crt/ca.key
+# are preserved automatically).
 cert_sans:
   - "pepper-master.example.com"
   - "192.168.1.10"

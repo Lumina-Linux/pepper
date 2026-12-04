@@ -6,44 +6,56 @@ import (
 	"net"
 	"os"
 	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"pepper/internal/protocol"
 )
 
 var Version = "1.1.0"
 
-const socketPath = "/tmp/pepper.sock"
-
-type CommandRequest struct {
-	Target   string            `json:"target"`
-	Function string            `json:"function"`
-	Arg      string            `json:"arg,omitempty"`
-	Args     map[string]string `json:"args,omitempty"`
-}
-
-type CommandResponse struct {
-	MinionID string            `json:"minion_id"`
-	Output   string            `json:"output,omitempty"`
-	Changes  map[string]string `json:"changes,omitempty"`
-	Error    string            `json:"error,omitempty"`
-}
+const defaultSocketPath = "/run/pepper/pepper.sock"
 
 func printHelp() {
 	fmt.Printf("Pepper CLI v%s - Master Control Utility\n\n", Version)
 	fmt.Println("Usage:")
-	fmt.Println("  pepper <target> <function> [argument]")
-	fmt.Println("  pepper key <list|accept|reject> [minion_id]")
+	fmt.Println("  pepper <target> <function> [argument] [--test]")
+	fmt.Println("  pepper key <list|accept|reject|finger> [minion_id]")
 	fmt.Println("\nTargets:")
 	fmt.Println("  '*'          All connected minions")
 	fmt.Println("  'infra'      Specific minion ID")
-	fmt.Println("  '@homelab'   All minions in a group")
+	fmt.Println("  '@homelab'   All minions in a Master-defined group")
 	fmt.Println("\nOptions:")
-	fmt.Println("  -v, --version    Show version and exit")
-	fmt.Println("  -h, --help       Show this help message")
+	fmt.Println("  --test, test=true   Dry-run mode (report changes without modifying target)")
+	fmt.Println("  -v, --version       Show version and exit")
+	fmt.Println("  -h, --help          Show this help message")
 	fmt.Println("\nExamples:")
 	fmt.Println("  pepper key list")
+	fmt.Println("  pepper key finger")
 	fmt.Println("  pepper key accept backend")
 	fmt.Println("  pepper '*' test.ping")
 	fmt.Println("  pepper '*' test.version")
-	fmt.Println("  pepper '*' state.apply highstate")
+	fmt.Println("  pepper '*' state.apply highstate --test")
+	fmt.Println("  pepper '*' state.highstate")
+}
+
+func resolveSocketPath(configPaths ...string) string {
+	if envSock := strings.TrimSpace(os.Getenv("PEPPER_SOCKET")); envSock != "" {
+		return envSock
+	}
+	for _, path := range configPaths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var cfg struct {
+			SocketPath string `yaml:"socket_path"`
+		}
+		if err := yaml.Unmarshal(data, &cfg); err == nil && strings.TrimSpace(cfg.SocketPath) != "" {
+			return strings.TrimSpace(cfg.SocketPath)
+		}
+	}
+	return defaultSocketPath
 }
 
 func main() {
@@ -61,13 +73,13 @@ func main() {
 		return
 	}
 
-	var req CommandRequest
+	var req protocol.CommandRequest
 	if os.Args[1] == "key" {
 		if len(os.Args) < 3 {
 			printHelp()
 			os.Exit(1)
 		}
-		req = CommandRequest{
+		req = protocol.CommandRequest{
 			Target:   "master",
 			Function: "key." + os.Args[2],
 		}
@@ -82,22 +94,29 @@ func main() {
 
 		var argParts []string
 		reqArgs := make(map[string]string)
+		literalMode := false
 
 		for _, a := range os.Args[3:] {
-			if a == "--test" || a == "test=true" {
+			if !literalMode && a == "--" {
+				literalMode = true
+				continue
+			}
+			if !literalMode && (a == "--test" || a == "test=true") {
 				reqArgs["test"] = "true"
 			} else {
 				argParts = append(argParts, a)
 			}
 		}
 
-		req = CommandRequest{
+		req = protocol.CommandRequest{
 			Target:   os.Args[1],
 			Function: os.Args[2],
 			Arg:      strings.Join(argParts, " "),
 			Args:     reqArgs,
 		}
 	}
+
+	socketPath := resolveSocketPath("pepper-master.yaml", "/opt/pepper/pepper-master.yaml")
 
 	conn, err := net.Dial("unix", socketPath)
 	if err != nil {
@@ -111,12 +130,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	var results []CommandResponse
+	var results []protocol.CommandResponse
 	if err := json.NewDecoder(conn).Decode(&results); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed to read response from Master: %v\n", err)
 		os.Exit(1)
 	}
 
+	hadError := false
 	for _, res := range results {
 		fmt.Printf("%s:\n", res.MinionID)
 		if res.Output != "" {
@@ -132,6 +152,11 @@ func main() {
 		}
 		if res.Error != "" {
 			fmt.Printf("  [ERROR] %s\n", res.Error)
+			hadError = true
 		}
+	}
+
+	if hadError {
+		os.Exit(1)
 	}
 }
