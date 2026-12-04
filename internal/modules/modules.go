@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Pepper - Lightweight mTLS 1.3 configuration management and remote execution orchestrator.
+// Copyright (C) 2026 Andres Arriegui
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Package modules implements local execution modules (test, grains, cmd, pkg,
+// service, and file) shared by pepper-minion and pepper-call.
 package modules
 
 import (
@@ -17,6 +37,7 @@ import (
 	"pepper/internal/protocol"
 )
 
+// validPkgPattern restricts package names to safe characters before passing them to package managers.
 var validPkgPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+:@=_-]*$`)
 
 // Execute runs a Pepper module function locally and returns a CommandResponse.
@@ -81,6 +102,8 @@ func ExecuteWithGrains(minionID, binName, version string, hostGrains map[string]
 	}
 }
 
+// execCmdRun executes a shell command (via /bin/sh on Unix or PowerShell on Windows)
+// and returns its combined stdout/stderr output.
 func execCmdRun(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	cmdStr := req.Arg
 	if cmdStr == "" {
@@ -116,6 +139,8 @@ func execCmdRun(minionID string, req protocol.CommandRequest, testMode bool) pro
 	return protocol.CommandResponse{MinionID: minionID, Output: outputStr}
 }
 
+// execPkgInstalled ensures one or more requested packages are installed using the
+// host's available package manager (apt, pacman, dnf, or apk).
 func execPkgInstalled(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	var pkgs []string
 	rawList := req.Args["pkgs"]
@@ -222,6 +247,8 @@ func execPkgInstalled(minionID string, req protocol.CommandRequest, testMode boo
 	}
 }
 
+// execServiceRunning ensures a systemd service is active and enabled, and reloads
+// or restarts it when triggered by a watched state change.
 func execServiceRunning(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	svcName := req.Args["name"]
 	if svcName == "" {
@@ -326,6 +353,8 @@ func execServiceRunning(minionID string, req protocol.CommandRequest, testMode b
 	}
 }
 
+// execFileManaged ensures a file exists with the desired content, permissions,
+// and ownership, writing updates atomically when changes are needed.
 func execFileManaged(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	filePath := req.Args["name"]
 	rawContent := req.Args["content"]
@@ -466,6 +495,8 @@ func execFileManaged(minionID string, req protocol.CommandRequest, testMode bool
 	}
 }
 
+// writeFileAtomic writes data to a temporary file in the destination directory,
+// applies target permissions and ownership, syncs to disk, and renames it into place.
 func writeFileAtomic(filePath string, data []byte, perm os.FileMode, uid, gid int) error {
 	dir := filepath.Dir(filePath)
 	tmpFile, err := os.CreateTemp(dir, ".pepper-tmp-*")

@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Pepper - Lightweight mTLS 1.3 configuration management and remote execution orchestrator.
+// Copyright (C) 2026 Andres Arriegui
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Command pepper-call executes Pepper modules locally on a minion host, fetching
+// rendered state plans from pepper-master over mTLS 1.3 when applying states.
 package main
 
 import (
@@ -21,6 +41,7 @@ import (
 
 var Version = "1.2.0"
 
+// printHelp prints usage instructions, supported flags, and example invocations.
 func printHelp() {
 	fmt.Printf("Pepper Call v%s - Local/On-Demand Minion Execution Utility\n\n", Version)
 	fmt.Println("Usage: pepper-call <function> [argument] [--test]")
@@ -34,11 +55,13 @@ func printHelp() {
 	fmt.Println("  pepper-call grains.items")
 	fmt.Println("  pepper-call grains.get os")
 	fmt.Println("  pepper-call cmd.run \"uname -a\"")
-	fmt.Println("  pepper-call state.apply base")
+	fmt.Println("  pepper-call state.apply <state>")
 	fmt.Println("  pepper-call state.apply highstate --test")
 	fmt.Println("  pepper-call state.highstate")
 }
 
+// main parses CLI arguments and executes either a Master-fetched state plan
+// (for state.apply / state.highstate) or a single local module function.
 func main() {
 	if len(os.Args) < 2 {
 		printHelp()
@@ -160,6 +183,8 @@ func main() {
 	}
 }
 
+// fetchPlanFromMaster connects to pepper-master over mTLS 1.3, sends a FETCH_PLAN
+// request with the host's grains, and returns the rendered state steps to execute.
 func fetchPlanFromMaster(cfg config.MinionConfig, hostGrains map[string]any, stateArg string) ([]protocol.StateStep, error) {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(cfg.CertDir, "client.crt"),

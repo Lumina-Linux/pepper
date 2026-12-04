@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Pepper - Lightweight mTLS 1.3 configuration management and remote execution orchestrator.
+// Copyright (C) 2026 Andres Arriegui
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Command pepper-minion is the lightweight mTLS 1.3 agent that enrolls with
+// pepper-master, maintains a persistent connection, and executes dispatched modules.
 package main
 
 import (
@@ -32,6 +52,8 @@ import (
 
 var Version = "1.2.0"
 
+// main loads minion configuration, initializes logging, and runs the reconnect loop
+// (certificate enrollment + mTLS daemon) until interrupted by SIGINT or SIGTERM.
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -77,6 +99,8 @@ func main() {
 	slog.Info("shutting down pepper-minion gracefully")
 }
 
+// loadOrCreatePrivateKey loads an existing PEM-encoded RSA private key from keyPath,
+// or generates and saves a new 2048-bit RSA key if the file does not exist.
 func loadOrCreatePrivateKey(keyPath string) (*rsa.PrivateKey, error) {
 	if _, err := os.Stat(keyPath); err == nil {
 		keyBytes, err := os.ReadFile(keyPath)
@@ -110,6 +134,8 @@ func loadOrCreatePrivateKey(keyPath string) (*rsa.PrivateKey, error) {
 	return privKey, nil
 }
 
+// verifyEnrolledCertificates validates the Master CA fingerprint (if configured)
+// and verifies that the signed client certificate chains back to the returned CA.
 func verifyEnrolledCertificates(caPEM, certPEM []byte, expectedMasterFinger string) (string, error) {
 	caFinger, err := protocol.PEMCertFingerprint(caPEM)
 	if err != nil {
@@ -145,6 +171,8 @@ func verifyEnrolledCertificates(caPEM, certPEM []byte, expectedMasterFinger stri
 	return caFinger, nil
 }
 
+// ensureCertificates ensures ca.crt, client.crt, and client.key exist in CertDir,
+// generating a CSR and requesting enrollment from pepper-master when missing.
 func ensureCertificates(cfg config.MinionConfig) error {
 	caPath := filepath.Join(cfg.CertDir, "ca.crt")
 	certPath := filepath.Join(cfg.CertDir, "client.crt")
@@ -244,6 +272,8 @@ func ensureCertificates(cfg config.MinionConfig) error {
 	return nil
 }
 
+// startMinionDaemon connects to pepper-master over mTLS 1.3, registers the minion
+// with its host grains, and loops to execute incoming CommandRequest payloads.
 func startMinionDaemon(cfg config.MinionConfig) error {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(cfg.CertDir, "client.crt"),

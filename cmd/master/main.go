@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Pepper - Lightweight mTLS 1.3 configuration management and remote execution orchestrator.
+// Copyright (C) 2026 Andres Arriegui
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Command pepper-master is the mTLS 1.3 orchestrator that manages minion PKI
+// enrollment, renders state/pillar plans, and dispatches commands from the CLI.
 package main
 
 import (
@@ -52,6 +72,7 @@ const (
 	maxPendingCSRs    = 100              // Cap pending CSR files to prevent disk flooding
 )
 
+// MasterConfig holds the YAML configuration for pepper-master.
 type MasterConfig struct {
 	MasterHost  string              `yaml:"master_host"`
 	MasterPort  int                 `yaml:"master_port"`
@@ -69,6 +90,7 @@ type MasterConfig struct {
 	CertSANs    []string            `yaml:"cert_sans"`
 }
 
+// MinionSession represents an active mTLS connection and command channel for a connected minion.
 type MinionSession struct {
 	ID       string
 	Conn     net.Conn
@@ -85,6 +107,8 @@ type enrollRateLimiter struct {
 	entries map[string][]time.Time
 }
 
+// newEnrollRateLimiter creates a per-IP sliding-window rate limiter allowing
+// up to limit requests per window duration.
 func newEnrollRateLimiter(limit int, window time.Duration) *enrollRateLimiter {
 	return &enrollRateLimiter{
 		window:  window,
@@ -93,6 +117,7 @@ func newEnrollRateLimiter(limit int, window time.Duration) *enrollRateLimiter {
 	}
 }
 
+// allow records an enrollment attempt for ip and reports whether it is within the rate limit.
 func (rl *enrollRateLimiter) allow(ip string) bool {
 	now := time.Now()
 	cutoff := now.Add(-rl.window)
@@ -130,6 +155,8 @@ var (
 	enrollLimiter    = newEnrollRateLimiter(30, time.Minute)
 )
 
+// main loads configuration, initializes PKI, starts the enrollment HTTP/HTTPS server,
+// CLI Unix control socket, and mTLS minion listener, and handles graceful shutdown.
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -271,6 +298,8 @@ func main() {
 	}
 }
 
+// buildMasterTLSConfig loads the Master's server certificate and CA pool to
+// construct an mTLS 1.3 tls.Config that requires verified client certificates.
 func buildMasterTLSConfig(cfg MasterConfig) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(cfg.CertDir, "server.crt"),
@@ -298,6 +327,8 @@ func buildMasterTLSConfig(cfg MasterConfig) (*tls.Config, error) {
 	}, nil
 }
 
+// startControlSocket creates the restricted (0600) Unix domain socket used by
+// the pepper CLI and spawns a goroutine to accept incoming CLI connections.
 func startControlSocket(sockPath string, cfg MasterConfig) (net.Listener, error) {
 	sockDir := filepath.Dir(sockPath)
 	if sockDir != "" && sockDir != "." && sockDir != "/tmp" {
@@ -335,10 +366,12 @@ func startControlSocket(sockPath string, cfg MasterConfig) (net.Listener, error)
 	return l, nil
 }
 
+// sanitizeMinionID validates and trims a minion ID, returning an empty string if invalid.
 func sanitizeMinionID(id string) string {
 	return protocol.ValidateMinionID(id)
 }
 
+// randomSerialNumber generates a positive random 128-bit X.509 certificate serial number.
 func randomSerialNumber() (*big.Int, error) {
 	limit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, limit)
@@ -351,6 +384,8 @@ func randomSerialNumber() (*big.Int, error) {
 	return serial, nil
 }
 
+// parseAndVerifyCSR decodes a PEM CSR, verifies its self-signature, and enforces
+// minimum public key strength (RSA >= 2048, ECDSA >= 256, or Ed25519).
 func parseAndVerifyCSR(csrPEM []byte) (*x509.CertificateRequest, error) {
 	blockCSR, _ := pem.Decode(csrPEM)
 	if blockCSR == nil {
@@ -382,6 +417,7 @@ func parseAndVerifyCSR(csrPEM []byte) (*x509.CertificateRequest, error) {
 	return csr, nil
 }
 
+// publicKeysEqual reports whether two cryptographic public keys are equal.
 func publicKeysEqual(a, b any) bool {
 	type equalKey interface {
 		Equal(crypto.PublicKey) bool
@@ -393,6 +429,7 @@ func publicKeysEqual(a, b any) bool {
 	return ka.Equal(b)
 }
 
+// loadCA loads the Master's Root CA certificate and RSA private key from certDir.
 func loadCA(certDir string) (*x509.Certificate, *rsa.PrivateKey, error) {
 	caCertBytes, err := os.ReadFile(filepath.Join(certDir, "ca.crt"))
 	if err != nil {
@@ -424,6 +461,8 @@ func loadCA(certDir string) (*x509.Certificate, *rsa.PrivateKey, error) {
 	return caCert, caPrivKey, nil
 }
 
+// signCSR validates csrPEM and signs a 1-year client authentication certificate
+// for minionID using the Master Root CA.
 func signCSR(cfg MasterConfig, csrPEM []byte, minionID string) ([]byte, error) {
 	csr, err := parseAndVerifyCSR(csrPEM)
 	if err != nil {
@@ -457,6 +496,8 @@ func signCSR(cfg MasterConfig, csrPEM []byte, minionID string) ([]byte, error) {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientBytes}), nil
 }
 
+// verifyAcceptedCert confirms that peerCert byte-for-byte matches the currently
+// accepted certificate stored on disk for minionID.
 func verifyAcceptedCert(certDir, minionID string, peerCert *x509.Certificate) error {
 	acceptedPath := filepath.Join(certDir, "accepted", minionID+".crt")
 	acceptedBytes, err := os.ReadFile(acceptedPath)
@@ -477,6 +518,8 @@ func verifyAcceptedCert(certDir, minionID string, peerCert *x509.Certificate) er
 	return nil
 }
 
+// handleKeyCommand processes local CLI key management commands
+// (key.list, key.accept, key.finger, and key.reject).
 func handleKeyCommand(cfg MasterConfig, req protocol.CommandRequest) protocol.CommandResponse {
 	pendingDir := filepath.Join(cfg.CertDir, "pending")
 	acceptedDir := filepath.Join(cfg.CertDir, "accepted")
@@ -660,6 +703,8 @@ func safeJoinUnderRoot(rootDir, relPath string) (string, error) {
 	return absTarget, nil
 }
 
+// readStateTreeFile reads a file referenced by a state (optionally prefixed with "pepper://")
+// while ensuring the path remains confined inside stateTree.
 func readStateTreeFile(stateTree, rawSource string) ([]byte, error) {
 	rel := strings.TrimPrefix(strings.TrimSpace(rawSource), "pepper://")
 	fullPath, err := safeJoinUnderRoot(stateTree, rel)
@@ -673,6 +718,8 @@ func readStateTreeFile(stateTree, rawSource string) ([]byte, error) {
 	return data, nil
 }
 
+// loadNodegroups loads and merges Master-defined nodegroups from inline config
+// and the external groups YAML file.
 func loadNodegroups(cfg MasterConfig) map[string][]string {
 	merged := make(map[string][]string)
 
@@ -741,6 +788,8 @@ func resolveGroupsForMinion(cfg MasterConfig, minionID string) []string {
 	return matched
 }
 
+// deepMergeMaps recursively merges keys from src into dst, overwriting scalar
+// values while merging nested maps in place.
 func deepMergeMaps(dst, src map[string]any) {
 	for k, v := range src {
 		if srcMap, ok := v.(map[string]any); ok {
@@ -753,6 +802,8 @@ func deepMergeMaps(dst, src map[string]any) {
 	}
 }
 
+// loadYAMLFileIntoMap reads a YAML file at path and deep-merges its contents
+// into target, returning true if the file was successfully loaded.
 func loadYAMLFileIntoMap(path string, target map[string]any) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -767,6 +818,8 @@ func loadYAMLFileIntoMap(path string, target map[string]any) bool {
 	return true
 }
 
+// loadPillarForMinion builds a minion's pillar data by layering common.yaml,
+// matching group pillar files, and minion-specific pillar files in order of precedence.
 func loadPillarForMinion(pillarRoots, minionID string, groups []string) map[string]any {
 	data := map[string]any{
 		"minion_id": minionID,
@@ -809,6 +862,8 @@ func loadPillarForMinion(pillarRoots, minionID string, groups []string) map[stri
 	return data
 }
 
+// renderTemplate renders a Go text/template string against data with missing keys
+// resolving to zero values.
 func renderTemplate(raw string, data map[string]any) (string, error) {
 	tmpl, err := template.New("pepper").Option("missingkey=zero").Parse(raw)
 	if err != nil {
@@ -821,6 +876,8 @@ func renderTemplate(raw string, data map[string]any) (string, error) {
 	return buf.String(), nil
 }
 
+// parseTopPPS parses top.pps and returns the ordered, deduplicated list of state
+// names whose target matches "*", minionID, or any of the minion's @groups.
 func parseTopPPS(content, minionID string, groups []string) ([]string, error) {
 	var root yaml.Node
 	if err := yaml.Unmarshal([]byte(content), &root); err != nil {
@@ -863,6 +920,8 @@ func parseTopPPS(content, minionID string, groups []string) ([]string, error) {
 	return matchedStates, nil
 }
 
+// parsePPSManifest parses a rendered .pps YAML state manifest into an ordered
+// slice of StateSteps, preserving declaration order and watch dependencies.
 func parsePPSManifest(content string) ([]protocol.StateStep, error) {
 	var root yaml.Node
 	if err := yaml.Unmarshal([]byte(content), &root); err != nil {
@@ -944,6 +1003,8 @@ func parsePPSManifest(content string) ([]protocol.StateStep, error) {
 	return steps, nil
 }
 
+// decodeGrainsPayload base64-decodes and unmarshals a minion's JSON grains payload,
+// returning an empty map on missing or malformed input.
 func decodeGrainsPayload(encoded string) map[string]any {
 	trimmed := strings.TrimSpace(encoded)
 	if trimmed == "" {
@@ -960,6 +1021,8 @@ func decodeGrainsPayload(encoded string) map[string]any {
 	return parsed
 }
 
+// buildStateSteps compiles and renders the requested state (or highstate via top.pps)
+// for a minion, embedding file.managed sources and template outputs into each step.
 func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionGrains map[string]any, stateArg string) ([]protocol.StateStep, error) {
 	// Pillars are loaded strictly from Master-authoritative groups and mTLS CN.
 	// Grains are injected ONLY into the template rendering context under .grains.
@@ -1048,6 +1111,8 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 	return steps, nil
 }
 
+// sendStepAndWait sends a single CommandRequest to a minion session and blocks
+// until a CommandResponse arrives, the minion disconnects, or timeout expires.
 func sendStepAndWait(m *MinionSession, stepReq protocol.CommandRequest, timeout time.Duration) (protocol.CommandResponse, error) {
 	payload, err := json.Marshal(stepReq)
 	if err != nil {
@@ -1083,6 +1148,8 @@ func sendStepAndWait(m *MinionSession, stepReq protocol.CommandRequest, timeout 
 	}
 }
 
+// handleCLICommand decodes a command from the pepper CLI socket, resolves matching
+// minions (or handles key.* commands), dispatches steps concurrently, and writes back results.
 func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	defer cliConn.Close()
 
@@ -1251,6 +1318,8 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	_ = json.NewEncoder(cliConn).Encode(results)
 }
 
+// readBoundedLine reads a newline-delimited line from r, failing if the line
+// exceeds maxBytes to guard against unbounded memory consumption.
 func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
 	var buf bytes.Buffer
 	for {
@@ -1268,6 +1337,8 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
 	}
 }
 
+// handleMinionConnection authenticates a minion's mTLS connection against the
+// accepted certificate store and handles either a one-shot FETCH_PLAN or a persistent REGISTER session.
 func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	remoteAddr := conn.RemoteAddr().String()
 
@@ -1412,6 +1483,8 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	}
 }
 
+// loadMasterConfig loads pepper-master.yaml from path or /opt/pepper/pepper-master.yaml,
+// applying sensible defaults for any omitted fields.
 func loadMasterConfig(path string) (MasterConfig, error) {
 	cfg := MasterConfig{
 		MasterHost:  "0.0.0.0",
@@ -1438,6 +1511,8 @@ func loadMasterConfig(path string) (MasterConfig, error) {
 	return cfg, nil
 }
 
+// setupMasterPKI initializes the certificate directories, creates a 4096-bit Root CA
+// if none exists, and issues the Master's server certificate if missing.
 func setupMasterPKI(cfg MasterConfig) error {
 	if err := os.MkdirAll(cfg.CertDir, 0700); err != nil {
 		return err
@@ -1565,6 +1640,8 @@ func setupMasterPKI(cfg MasterConfig) error {
 	return nil
 }
 
+// handleEnrollmentHTTP handles POST /enroll requests from minions, validating the CSR
+// and either returning an accepted cert, auto-signing via token, or queuing the CSR for approval.
 func handleEnrollmentHTTP(w http.ResponseWriter, r *http.Request, cfg MasterConfig) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST method required with CSR body", http.StatusMethodNotAllowed)

@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Pepper - Lightweight mTLS 1.3 configuration management and remote execution orchestrator.
+// Copyright (C) 2026 Andres Arriegui
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// Package grains collects, formats, and matches host system facts ("grains")
+// used for targeting and state template rendering.
 package grains
 
 import (
@@ -62,6 +82,8 @@ func Collect(minionID, version string, custom map[string]any) map[string]any {
 	return g
 }
 
+// defaultOSFamily maps a Go runtime.GOOS value to a Salt-style OS family name
+// for non-Linux platforms (or as a fallback when /etc/os-release is unavailable).
 func defaultOSFamily(goos string) string {
 	switch goos {
 	case "windows":
@@ -75,6 +97,8 @@ func defaultOSFamily(goos string) string {
 	}
 }
 
+// collectIPv4 returns a sorted, deduplicated list of non-loopback IPv4 addresses
+// assigned to the host's network interfaces.
 func collectIPv4() []string {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -129,6 +153,8 @@ func ParseOSRelease(content string) (osID, osRelease, osFullName, osFamily strin
 	return osID, osRelease, osFullName, osFamily
 }
 
+// classifyOSFamily derives a normalized OS family name (such as "Debian",
+// "RedHat", "Arch", "Alpine", or "Suse") from /etc/os-release ID and ID_LIKE fields.
 func classifyOSFamily(id, idLike string) string {
 	combined := id + " " + idLike
 	switch {
@@ -218,6 +244,7 @@ func Match(g map[string]any, expr string) bool {
 	return matchValue(val, pattern)
 }
 
+// matchString performs a case-insensitive exact or glob match of candidate against pattern.
 func matchString(candidate, pattern string) bool {
 	c := strings.ToLower(strings.TrimSpace(candidate))
 	p := strings.ToLower(strings.TrimSpace(pattern))
@@ -228,6 +255,7 @@ func matchString(candidate, pattern string) bool {
 	return err == nil && matched
 }
 
+// matchValue checks whether a grain value (scalar or slice) matches the given pattern.
 func matchValue(val any, pattern string) bool {
 	switch v := val.(type) {
 	case string:
