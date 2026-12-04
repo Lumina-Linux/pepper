@@ -456,8 +456,18 @@ func parsePPSManifest(content string) ([]StateStep, error) {
 				for _, item := range argsSeq.Content {
 					if item.Kind == yaml.MappingNode && len(item.Content) >= 2 {
 						k := item.Content[0].Value
-						v := item.Content[1].Value
-						args[k] = v
+						valNode := item.Content[1]
+						if valNode.Kind == yaml.SequenceNode {
+							var vals []string
+							for _, seqItem := range valNode.Content {
+								if v := strings.TrimSpace(seqItem.Value); v != "" {
+									vals = append(vals, v)
+								}
+							}
+							args[k] = strings.Join(vals, ",")
+						} else {
+							args[k] = valNode.Value
+						}
 					}
 				}
 			}

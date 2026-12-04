@@ -263,18 +263,22 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		}
 
 	case "cmd.run":
-		if req.Arg == "" {
-			return CommandResponse{
-				MinionID: minionID,
-				Error:    "cmd.run requires a command argument",
-			}
+		cmdStr := req.Arg
+		if cmdStr == "" {
+			cmdStr = req.Args["name"]
+		}
+		if cmdStr == "" {
+			cmdStr = req.Args["command"]
+		}
+		if cmdStr == "" {
+			return CommandResponse{MinionID: minionID, Error: "cmd.run requires a command argument"}
 		}
 
 		var cmd *exec.Cmd
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("powershell", "-Command", req.Arg)
+			cmd = exec.Command("powershell", "-Command", cmdStr)
 		} else {
-			cmd = exec.Command("/bin/sh", "-c", req.Arg)
+			cmd = exec.Command("/bin/sh", "-c", cmdStr)
 		}
 
 		out, err := cmd.CombinedOutput()

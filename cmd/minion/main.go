@@ -298,15 +298,22 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		return CommandResponse{MinionID: minionID, Output: fmt.Sprintf("pepper-minion %s", Version)}
 
 	case "cmd.run":
-		if req.Arg == "" {
+		cmdStr := req.Arg
+		if cmdStr == "" {
+			cmdStr = req.Args["name"]
+		}
+		if cmdStr == "" {
+			cmdStr = req.Args["command"]
+		}
+		if cmdStr == "" {
 			return CommandResponse{MinionID: minionID, Error: "cmd.run requires a command argument"}
 		}
 
 		var cmd *exec.Cmd
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("powershell", "-Command", req.Arg)
+			cmd = exec.Command("powershell", "-Command", cmdStr)
 		} else {
-			cmd = exec.Command("/bin/sh", "-c", req.Arg)
+			cmd = exec.Command("/bin/sh", "-c", cmdStr)
 		}
 
 		out, err := cmd.CombinedOutput()
@@ -317,56 +324,93 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		return CommandResponse{MinionID: minionID, Output: outputStr}
 
 	case "pkg.installed":
-		pkgName := req.Args["name"]
-		if pkgName == "" {
-			return CommandResponse{MinionID: minionID, Error: "pkg.installed requires the 'name' argument"}
+		var pkgs []string
+		rawList := req.Args["pkgs"]
+		if rawList == "" {
+			rawList = req.Args["name"]
+		}
+		for _, p := range strings.Split(rawList, ",") {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				pkgs = append(pkgs, trimmed)
+			}
+		}
+		if len(pkgs) == 0 {
+			return CommandResponse{MinionID: minionID, Error: "pkg.installed requires 'name' or 'pkgs' argument"}
 		}
 
-		var checkCmd, installCmd *exec.Cmd
-		isInstalled := false
-
+		// Detectar gestor de paquetes
+		pkgMgr := ""
 		if _, err := exec.LookPath("apt-get"); err == nil {
-			checkCmd = exec.Command("dpkg-query", "-W", "-f=${Status}", pkgName)
-			out, err := checkCmd.CombinedOutput()
-			isInstalled = err == nil && strings.Contains(string(out), "install ok installed")
-			installCmd = exec.Command("/bin/sh", "-c", fmt.Sprintf("DEBIAN_FRONTEND=noninteractive apt-get install -y %s", pkgName))
+			pkgMgr = "apt"
 		} else if _, err := exec.LookPath("pacman"); err == nil {
-			checkCmd = exec.Command("pacman", "-Q", pkgName)
-			isInstalled = checkCmd.Run() == nil
-			installCmd = exec.Command("pacman", "-S", "--noconfirm", pkgName)
+			pkgMgr = "pacman"
 		} else if _, err := exec.LookPath("dnf"); err == nil {
-			checkCmd = exec.Command("rpm", "-q", pkgName)
-			isInstalled = checkCmd.Run() == nil
-			installCmd = exec.Command("dnf", "install", "-y", pkgName)
+			pkgMgr = "dnf"
 		} else if _, err := exec.LookPath("apk"); err == nil {
-			checkCmd = exec.Command("apk", "info", "-e", pkgName)
-			isInstalled = checkCmd.Run() == nil
-			installCmd = exec.Command("apk", "add", pkgName)
+			pkgMgr = "apk"
 		} else {
 			return CommandResponse{MinionID: minionID, Error: "No supported package manager found (apt, pacman, dnf, apk)"}
 		}
 
-		if isInstalled {
+		// Filtrar solo los paquetes que faltan
+		var missing []string
+		for _, p := range pkgs {
+			installed := false
+			switch pkgMgr {
+			case "apt":
+				out, err := exec.Command("dpkg-query", "-W", "-f=${Status}", p).CombinedOutput()
+				installed = err == nil && strings.Contains(string(out), "install ok installed")
+			case "pacman":
+				installed = exec.Command("pacman", "-Q", p).Run() == nil
+			case "dnf":
+				installed = exec.Command("rpm", "-q", p).Run() == nil
+			case "apk":
+				installed = exec.Command("apk", "info", "-e", p).Run() == nil
+			}
+			if !installed {
+				missing = append(missing, p)
+			}
+		}
+
+		if len(missing) == 0 {
 			return CommandResponse{
 				MinionID: minionID,
-				Output:   fmt.Sprintf("Package '%s' is already installed. No changes.", pkgName),
+				Output:   fmt.Sprintf("Packages [%s] are already installed. No changes.", strings.Join(pkgs, ", ")),
 				Changes:  map[string]string{},
 			}
+		}
+
+		// Instalar todos los faltantes en una sola llamada
+		var installCmd *exec.Cmd
+		switch pkgMgr {
+		case "apt":
+			installCmd = exec.Command("apt-get", append([]string{"install", "-y"}, missing...)...)
+			installCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		case "pacman":
+			installCmd = exec.Command("pacman", append([]string{"-S", "--noconfirm"}, missing...)...)
+		case "dnf":
+			installCmd = exec.Command("dnf", append([]string{"install", "-y"}, missing...)...)
+		case "apk":
+			installCmd = exec.Command("apk", append([]string{"add"}, missing...)...)
 		}
 
 		installOut, installErr := installCmd.CombinedOutput()
 		if installErr != nil {
 			return CommandResponse{
 				MinionID: minionID,
-				Output:   strings.TrimSpace(string(installOut)),
-				Error:    fmt.Sprintf("Failed to install %s: %s", pkgName, installErr.Error()),
+				Output:   string(installOut),
+				Error:    installErr.Error(),
 			}
 		}
 
+		changes := make(map[string]string, len(missing))
+		for _, p := range missing {
+			changes[p] = "installed"
+		}
 		return CommandResponse{
 			MinionID: minionID,
-			Output:   fmt.Sprintf("Package '%s' installed successfully.", pkgName),
-			Changes:  map[string]string{pkgName: "installed"},
+			Output:   fmt.Sprintf("Installed packages: %s", strings.Join(missing, ", ")),
+			Changes:  changes,
 		}
 
 	case "service.running":
