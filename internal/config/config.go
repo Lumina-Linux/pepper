@@ -12,16 +12,17 @@ const FallbackMinionConfigPath = "/opt/pepper/pepper-minion.yaml"
 
 // MinionConfig holds configuration shared by pepper-minion and pepper-call.
 type MinionConfig struct {
-	MasterHost   string   `yaml:"master_host"`
-	MasterPort   int      `yaml:"master_port"`
-	EnrollURL    string   `yaml:"enroll_url"`
-	EnrollToken  string   `yaml:"enroll_token"`
-	MasterFinger string   `yaml:"master_finger"`
-	MinionID     string   `yaml:"minion_id"`
-	Groups       []string `yaml:"groups"` // Deprecated: groups are now resolved authoritatively on the Master.
-	CertDir      string   `yaml:"cert_dir"`
-	LogFile      string   `yaml:"log_file"`
-	LogLevel     string   `yaml:"log_level"`
+	MasterHost   string         `yaml:"master_host"`
+	MasterPort   int            `yaml:"master_port"`
+	EnrollURL    string         `yaml:"enroll_url"`
+	EnrollToken  string         `yaml:"enroll_token"`
+	MasterFinger string         `yaml:"master_finger"`
+	MinionID     string         `yaml:"minion_id"`
+	Groups       []string       `yaml:"groups"` // Deprecated: groups are now resolved authoritatively on the Master.
+	Grains       map[string]any `yaml:"grains"` // Optional custom host facts (grains) reported to Master for templates & G@ targeting.
+	CertDir      string         `yaml:"cert_dir"`
+	LogFile      string         `yaml:"log_file"`
+	LogLevel     string         `yaml:"log_level"`
 }
 
 // LoadMinionConfig loads pepper-minion.yaml from path or /opt/pepper/pepper-minion.yaml,

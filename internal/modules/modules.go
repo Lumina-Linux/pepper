@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"pepper/internal/grains"
 	"pepper/internal/protocol"
 )
 
@@ -21,6 +22,11 @@ var validPkgPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+:@=_-]*$`)
 // Execute runs a Pepper module function locally and returns a CommandResponse.
 // binName and version are used for test.version output (e.g., "pepper-minion" or "pepper-call").
 func Execute(minionID, binName, version string, req protocol.CommandRequest) protocol.CommandResponse {
+	return ExecuteWithGrains(minionID, binName, version, nil, req)
+}
+
+// ExecuteWithGrains runs a Pepper module function with pre-collected host grains.
+func ExecuteWithGrains(minionID, binName, version string, hostGrains map[string]any, req protocol.CommandRequest) protocol.CommandResponse {
 	testMode := req.Args["test"] == "true"
 
 	switch req.Function {
@@ -29,6 +35,31 @@ func Execute(minionID, binName, version string, req protocol.CommandRequest) pro
 
 	case "test.version":
 		return protocol.CommandResponse{MinionID: minionID, Output: fmt.Sprintf("%s %s", binName, version)}
+
+	case "grains.items":
+		g := hostGrains
+		if g == nil {
+			g = grains.Collect(minionID, version, nil)
+		}
+		return protocol.CommandResponse{MinionID: minionID, Output: grains.FormatValue(g)}
+
+	case "grains.get":
+		key := strings.TrimSpace(req.Arg)
+		if key == "" {
+			key = strings.TrimSpace(req.Args["key"])
+		}
+		if key == "" {
+			return protocol.CommandResponse{MinionID: minionID, Error: "grains.get requires a grain key argument"}
+		}
+		g := hostGrains
+		if g == nil {
+			g = grains.Collect(minionID, version, nil)
+		}
+		val, ok := grains.Get(g, key)
+		if !ok {
+			return protocol.CommandResponse{MinionID: minionID, Output: ""}
+		}
+		return protocol.CommandResponse{MinionID: minionID, Output: grains.FormatValue(val)}
 
 	case "cmd.run":
 		return execCmdRun(minionID, req, testMode)

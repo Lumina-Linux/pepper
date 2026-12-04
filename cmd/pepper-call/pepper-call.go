@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"pepper/internal/config"
+	"pepper/internal/grains"
 	"pepper/internal/modules"
 	"pepper/internal/protocol"
 )
@@ -29,6 +31,8 @@ func printHelp() {
 	fmt.Println("\nExamples:")
 	fmt.Println("  pepper-call test.ping")
 	fmt.Println("  pepper-call test.version")
+	fmt.Println("  pepper-call grains.items")
+	fmt.Println("  pepper-call grains.get os")
 	fmt.Println("  pepper-call cmd.run \"uname -a\"")
 	fmt.Println("  pepper-call state.apply base")
 	fmt.Println("  pepper-call state.apply highstate --test")
@@ -51,6 +55,7 @@ func main() {
 	}
 
 	cfg := config.LoadMinionConfig(config.DefaultMinionConfigPath)
+	hostGrains := grains.Collect(cfg.MinionID, Version, cfg.Grains)
 	function := os.Args[1]
 
 	var argParts []string
@@ -75,7 +80,7 @@ func main() {
 			stateArg = "highstate"
 		}
 
-		steps, err := fetchPlanFromMaster(cfg, stateArg)
+		steps, err := fetchPlanFromMaster(cfg, hostGrains, stateArg)
 		if err != nil {
 			fmt.Printf("%s:\n  [ERROR] %v\n", cfg.MinionID, err)
 			os.Exit(1)
@@ -100,7 +105,7 @@ func main() {
 				step.Args["reload"] = "true"
 			}
 
-			resp := modules.Execute(cfg.MinionID, "pepper-call", Version, protocol.CommandRequest{
+			resp := modules.ExecuteWithGrains(cfg.MinionID, "pepper-call", Version, hostGrains, protocol.CommandRequest{
 				Target:   cfg.MinionID,
 				Function: step.Function,
 				Arg:      step.Arg,
@@ -130,7 +135,7 @@ func main() {
 		return
 	}
 
-	resp := modules.Execute(cfg.MinionID, "pepper-call", Version, protocol.CommandRequest{
+	resp := modules.ExecuteWithGrains(cfg.MinionID, "pepper-call", Version, hostGrains, protocol.CommandRequest{
 		Target:   cfg.MinionID,
 		Function: function,
 		Arg:      arg,
@@ -155,7 +160,7 @@ func main() {
 	}
 }
 
-func fetchPlanFromMaster(cfg config.MinionConfig, stateArg string) ([]protocol.StateStep, error) {
+func fetchPlanFromMaster(cfg config.MinionConfig, hostGrains map[string]any, stateArg string) ([]protocol.StateStep, error) {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(cfg.CertDir, "client.crt"),
 		filepath.Join(cfg.CertDir, "client.key"),
@@ -194,7 +199,12 @@ func fetchPlanFromMaster(cfg config.MinionConfig, stateArg string) ([]protocol.S
 
 	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 
-	reqLine := fmt.Sprintf("FETCH_PLAN:%s|%s|%s\n", cfg.MinionID, strings.Join(cfg.Groups, ","), stateArg)
+	grainsB64 := ""
+	if grainsJSON, err := json.Marshal(hostGrains); err == nil {
+		grainsB64 = base64.StdEncoding.EncodeToString(grainsJSON)
+	}
+
+	reqLine := fmt.Sprintf("FETCH_PLAN:%s|%s|%s|%s\n", cfg.MinionID, strings.Join(cfg.Groups, ","), stateArg, grainsB64)
 	if _, err := conn.Write([]byte(reqLine)); err != nil {
 		return nil, fmt.Errorf("error sending FETCH_PLAN: %v", err)
 	}

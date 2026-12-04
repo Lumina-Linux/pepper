@@ -88,12 +88,15 @@ pepper key finger
 pepper key accept web-01
 pepper key reject web-01
 
-# Connectivity & versions
+# Connectivity, versions & host grains
 pepper '*' test.ping
 pepper '*' test.version
+pepper '*' grains.items
+pepper '*' grains.get os
 
-# Remote execution (by ID, wildcard, or Master-defined @group)
+# Remote execution (by ID, wildcard, Master @group, or G@ grain)
 pepper '@webservers' cmd.run "uptime"
+pepper 'G@os:debian' cmd.run "uname -r"
 
 # State management (Master-pushed) & --test dry-run mode
 pepper 'web-01' state.apply webserver --test
@@ -108,6 +111,7 @@ pepper-call state.apply highstate
 
 ## State Modules & Example Manifest (`.pps`)
 
+* `grains.items` / `grains.get` — inspect auto-detected host facts (`os`, `os_family`, `osrelease`, `arch`, `kernel`, `hostname`, `num_cpus`, `ipv4`) and optional custom `grains:` from `pepper-minion.yaml` (available in templates as `{{ .grains.* }}`)
 * `pkg.installed` — `apt`, `pacman`, `dnf`, `apk` (supports single `name` or bulk `pkgs` lists)
 * `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, and binary file support
 * `service.running` — `systemd` active + enabled checks, with single or multi-file `watch` triggers for automatic `reload-or-restart`
@@ -131,7 +135,7 @@ nginx_site_conf:
     - name: /etc/nginx/conf.d/app.conf
     - mode: "0644"
     - content: |
-        # Managed by Pepper for {{ .minion_id }} (env: {{ .env }})
+        # Managed by Pepper for {{ .minion_id }} ({{ .grains.os }}/{{ .grains.arch }}, env: {{ .env }})
 
 ensure_nginx_running:
   service.running:
@@ -140,6 +144,15 @@ ensure_nginx_running:
         - /etc/nginx/nginx.conf
         - /etc/nginx/conf.d/app.conf
 ```
+
+## Grains (Host Facts)
+
+Each Minion automatically collects host facts on startup (`id`, `hostname`, `kernel`, `arch`, `num_cpus`, `ipv4`, `os`, `os_family`, `osrelease`, `osfullname`, `pepper_version`) and merges any optional custom `grains:` defined in `pepper-minion.yaml`:
+
+* **Inspect:** `pepper '*' grains.items`, `pepper '*' grains.get os`, or locally with `pepper-call grains.items`.
+* **Target:** filter minions with SaltStack-style `G@key:pattern` expressions (case-insensitive, supports globs), e.g. `pepper 'G@os_family:Debian' test.ping` or `pepper 'G@ipv4:192.168.0.*' cmd.run "uptime"`.
+* **Templates:** reference grains in `.pps` manifests and `file.managed` templates via `{{ .grains.os }}`, `{{ .grains.arch }}`, `{{ .grains.hostname }}`, etc.
+* **Security boundary:** grains are never used to select Pillar files — secret isolation always remains strictly governed by the mTLS `CN` and Master-side `groups.yaml`.
 
 ## Logging
 

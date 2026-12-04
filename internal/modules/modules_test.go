@@ -23,6 +23,30 @@ func TestPingAndVersion(t *testing.T) {
 	}
 }
 
+func TestGrainsModules(t *testing.T) {
+	hostGrains := map[string]any{
+		"id":        "web-01",
+		"os":        "debian",
+		"os_family": "Debian",
+		"role":      "frontend",
+	}
+
+	items := ExecuteWithGrains("web-01", "pepper-minion", "1.1.0", hostGrains, protocol.CommandRequest{Function: "grains.items"})
+	if items.Error != "" || !strings.Contains(items.Output, "os: debian") || !strings.Contains(items.Output, "role: frontend") {
+		t.Fatalf("unexpected grains.items response: %+v", items)
+	}
+
+	get := ExecuteWithGrains("web-01", "pepper-minion", "1.1.0", hostGrains, protocol.CommandRequest{Function: "grains.get", Arg: "os"})
+	if get.Error != "" || get.Output != "debian" {
+		t.Fatalf("unexpected grains.get response: %+v", get)
+	}
+
+	missingArg := ExecuteWithGrains("web-01", "pepper-minion", "1.1.0", hostGrains, protocol.CommandRequest{Function: "grains.get"})
+	if missingArg.Error == "" {
+		t.Fatal("expected error when grains.get is called without a key")
+	}
+}
+
 func TestCmdRunDryRun(t *testing.T) {
 	resp := Execute("web-01", "pepper-minion", "1.1.0", protocol.CommandRequest{
 		Function: "cmd.run",

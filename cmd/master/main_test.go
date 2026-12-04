@@ -196,17 +196,17 @@ steal:
 	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
 
 	// Path traversal in stateArg must be rejected
-	if _, err := buildStateSteps(cfg, "web-01", nil, "../outside"); err == nil {
+	if _, err := buildStateSteps(cfg, "web-01", nil, nil, "../outside"); err == nil {
 		t.Fatal("expected error for path traversal in stateArg")
 	}
 
 	// Path traversal in file.managed source must be rejected
-	if _, err := buildStateSteps(cfg, "web-01", nil, "badsource"); err == nil {
+	if _, err := buildStateSteps(cfg, "web-01", nil, nil, "badsource"); err == nil {
 		t.Fatal("expected error for path traversal in file.managed source")
 	}
 
 	// Binary source file must be base64-encoded without corruption
-	steps, err := buildStateSteps(cfg, "web-01", nil, "app")
+	steps, err := buildStateSteps(cfg, "web-01", nil, nil, "app")
 	if err != nil {
 		t.Fatalf("buildStateSteps(app) failed: %v", err)
 	}
@@ -262,7 +262,7 @@ reload_single:
 	}
 
 	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
-	steps, err := buildStateSteps(cfg, "web-01", nil, "web")
+	steps, err := buildStateSteps(cfg, "web-01", nil, nil, "web")
 	if err != nil {
 		t.Fatalf("buildStateSteps failed: %v", err)
 	}
@@ -295,6 +295,40 @@ reload_single:
 	}
 	if protocol.MatchesWatch(steps[4], changes) {
 		t.Fatal("expected single watch for nginx.conf NOT to trigger when only app.conf changed")
+	}
+}
+
+func TestBuildStateStepsWithGrainsTemplate(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	manifest := `
+host_info:
+  file.managed:
+    - name: /etc/motd
+    - content: "host={{ .grains.hostname }} os={{ .grains.os }} arch={{ .grains.arch }}"
+`
+	if err := os.WriteFile(filepath.Join(stateDir, "motd.pps"), []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
+	minionGrains := map[string]any{
+		"hostname": "web-01.local",
+		"os":       "debian",
+		"arch":     "amd64",
+	}
+
+	steps, err := buildStateSteps(cfg, "web-01", nil, minionGrains, "motd")
+	if err != nil {
+		t.Fatalf("buildStateSteps with grains failed: %v", err)
+	}
+	want := "host=web-01.local os=debian arch=amd64"
+	if len(steps) != 1 || steps[0].Args["content"] != want {
+		t.Fatalf("got content %q, want %q", steps[0].Args["content"], want)
 	}
 }
 

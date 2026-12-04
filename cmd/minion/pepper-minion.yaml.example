@@ -52,5 +52,13 @@ log_file: "/var/log/pepper/minion.log"
 # Default: "info"
 log_level: "info"
 
+# Optional custom host facts (grains) merged with auto-detected grains
+# (os, os_family, osrelease, arch, kernel, hostname, num_cpus, ipv4).
+# Accessible in templates via {{ .grains.<key> }}, CLI via `grains.items` /
+# `grains.get`, and targeting via `pepper 'G@role:frontend' ...`.
+# grains:
+#   role: frontend
+#   rack: homelab-1
+
 # Note: Group membership (@webservers, etc.) is defined authoritatively on the
 # Master in groups.yaml (or `nodegroups` in pepper-master.yaml).

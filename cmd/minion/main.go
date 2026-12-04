@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"pepper/internal/config"
+	"pepper/internal/grains"
 	"pepper/internal/logging"
 	"pepper/internal/modules"
 	"pepper/internal/protocol"
@@ -285,7 +287,13 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 
 	slog.Info("connected to master via mTLS 1.3", "addr", masterAddr)
 
-	regPayload := fmt.Sprintf("REGISTER:%s|%s\n", cfg.MinionID, strings.Join(cfg.Groups, ","))
+	hostGrains := grains.Collect(cfg.MinionID, Version, cfg.Grains)
+	grainsB64 := ""
+	if grainsJSON, err := json.Marshal(hostGrains); err == nil {
+		grainsB64 = base64.StdEncoding.EncodeToString(grainsJSON)
+	}
+
+	regPayload := fmt.Sprintf("REGISTER:%s|%s|%s\n", cfg.MinionID, strings.Join(cfg.Groups, ","), grainsB64)
 	if _, err := conn.Write([]byte(regPayload)); err != nil {
 		return fmt.Errorf("error sending registration: %v", err)
 	}
@@ -304,7 +312,7 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 		}
 
 		slog.Info("executing module function", "function", req.Function, "test", req.Args["test"] == "true")
-		resp := modules.Execute(cfg.MinionID, "pepper-minion", Version, req)
+		resp := modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, hostGrains, req)
 		if resp.Error != "" {
 			slog.Warn("module function failed", "function", req.Function, "err", resp.Error)
 		} else {

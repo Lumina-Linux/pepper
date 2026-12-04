@@ -37,6 +37,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"pepper/internal/grains"
 	"pepper/internal/logging"
 	"pepper/internal/protocol"
 )
@@ -71,6 +72,7 @@ type MasterConfig struct {
 type MinionSession struct {
 	ID       string
 	Conn     net.Conn
+	Grains   map[string]any
 	RespChan chan protocol.CommandResponse
 	ExecMu   sync.Mutex
 }
@@ -942,8 +944,30 @@ func parsePPSManifest(content string) ([]protocol.StateStep, error) {
 	return steps, nil
 }
 
-func buildStateSteps(cfg MasterConfig, minionID string, groups []string, stateArg string) ([]protocol.StateStep, error) {
+func decodeGrainsPayload(encoded string) map[string]any {
+	trimmed := strings.TrimSpace(encoded)
+	if trimmed == "" {
+		return map[string]any{}
+	}
+	raw, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return map[string]any{}
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
+		return map[string]any{}
+	}
+	return parsed
+}
+
+func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionGrains map[string]any, stateArg string) ([]protocol.StateStep, error) {
+	// Pillars are loaded strictly from Master-authoritative groups and mTLS CN.
+	// Grains are injected ONLY into the template rendering context under .grains.
 	pillarData := loadPillarForMinion(cfg.PillarRoots, minionID, groups)
+	if minionGrains == nil {
+		minionGrains = map[string]any{}
+	}
+	pillarData["grains"] = minionGrains
 
 	var stateNames []string
 	if stateArg != "" && stateArg != "highstate" {
@@ -1082,11 +1106,18 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	var targets []targetEntry
 	isGroupTarget := strings.HasPrefix(req.Target, "@")
 	targetGroup := strings.TrimPrefix(req.Target, "@")
+	isGrainTarget := strings.HasPrefix(req.Target, "G@")
 
 	for id, session := range connectedMinions {
 		groups := resolveGroupsForMinion(cfg, id)
 		if req.Target == "*" || req.Target == id {
 			targets = append(targets, targetEntry{session: session, groups: groups})
+			continue
+		}
+		if isGrainTarget {
+			if grains.Match(session.Grains, req.Target) {
+				targets = append(targets, targetEntry{session: session, groups: groups})
+			}
 			continue
 		}
 		if isGroupTarget {
@@ -1132,7 +1163,7 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 					stateArg = "highstate"
 				}
 				var err error
-				steps, err = buildStateSteps(cfg, m.ID, groups, stateArg)
+				steps, err = buildStateSteps(cfg, m.ID, groups, m.Grains, stateArg)
 				if err != nil {
 					stepError = err.Error()
 				} else if len(steps) == 0 {
@@ -1290,16 +1321,20 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	if strings.HasPrefix(cleanLine, "FETCH_PLAN:") {
 		defer conn.Close()
 		payload := strings.TrimPrefix(cleanLine, "FETCH_PLAN:")
-		parts := strings.SplitN(payload, "|", 3)
+		parts := strings.SplitN(payload, "|", 4)
 
 		var stateArg string
-		if len(parts) == 3 {
+		var reqGrains map[string]any
+		if len(parts) >= 3 {
 			stateArg = strings.TrimSpace(parts[2])
+		}
+		if len(parts) == 4 {
+			reqGrains = decodeGrainsPayload(parts[3])
 		}
 
 		// Authoritative identity (CN) and Master-defined groups only.
 		groups := resolveGroupsForMinion(cfg, minionID)
-		steps, err := buildStateSteps(cfg, minionID, groups, stateArg)
+		steps, err := buildStateSteps(cfg, minionID, groups, reqGrains, stateArg)
 		var planResp protocol.PlanFetchResponse
 		if err != nil {
 			planResp.Error = err.Error()
@@ -1324,9 +1359,17 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 		return
 	}
 
+	var minionGrains map[string]any
+	regPayload := strings.TrimPrefix(cleanLine, "REGISTER:")
+	regParts := strings.SplitN(regPayload, "|", 3)
+	if len(regParts) == 3 {
+		minionGrains = decodeGrainsPayload(regParts[2])
+	}
+
 	session := &MinionSession{
 		ID:       minionID,
 		Conn:     conn,
+		Grains:   minionGrains,
 		RespChan: make(chan protocol.CommandResponse, 1),
 	}
 
