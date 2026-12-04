@@ -1,34 +1,39 @@
 # Pepper
 
-Lightweight, zero-bloat configuration management and remote execution orchestrator written in Go. Built as a modern, single-binary alternative to SaltStack with strict **mTLS 1.3** transport and **CSR-based** node enrollment.
+[![CI](https://github.com/Lumina-Linux/pepper/actions/workflows/ci.yml/badge.svg)](https://github.com/Lumina-Linux/pepper/actions/workflows/ci.yml)
+
+Lightweight, zero-bloat configuration management and remote execution orchestrator written in Go. Built as a modern, single-binary alternative to SaltStack with strict **mTLS 1.3** transport, **CSR-based** node enrollment, and **Master-authoritative** nodegroups.
 
 ## Architecture
 
-Pepper maintains a clean, symmetric 4-binary design:
+Pepper maintains a clean, symmetric 4-binary design with a single external dependency (`gopkg.in/yaml.v3`):
 
 * **Server side**
-  * `pepper-master`: Persistent orchestrator daemon (mTLS 1.3 listener, CSR enrollment API, state/pillar renderer, Master-authoritative nodegroups, and local Unix control socket).
-  * `pepper`: Master CLI utility to target minions, apply states, and manage keys.
+  * `pepper-master`: Persistent orchestrator daemon (mTLS 1.3 listener, CSR enrollment API, state/pillar renderer, hot-reloaded Master nodegroups, structured logging, and local Unix control socket at `/run/pepper/pepper.sock`).
+  * `pepper`: Master CLI utility to target minions, apply states (`--test` dry-run supported), and manage keys/fingerprints.
 * **Client side**
-  * `pepper-minion`: Lightweight agent daemon that maintains an mTLS 1.3 tunnel to the Master.
-  * `pepper-call`: On-demand local execution utility (fetches rendered state plans over mTLS and applies them locally).
+  * `pepper-minion`: Lightweight agent daemon that maintains an mTLS 1.3 tunnel to the Master with TCP keepalive and structured logging.
+  * `pepper-call`: On-demand local execution utility (fetches rendered state plans over mTLS and applies them locally, including `--test` dry-run mode).
 
 ## Security Model
 
 * **mTLS 1.3 Everywhere:** All Master-Minion traffic is mutually authenticated using an auto-generated Root CA. Minion identity is always derived from the signed certificate `CN`, never from self-reported text.
-* **Live Certificate Verification & Revocation:** Every mTLS connection verifies an exact match against `accepted/<minion_id>.crt`, and `pepper key reject <minion_id>` disconnects active sessions immediately.
-* **Private Keys Never Leave the Node:** Minions generate their own RSA private key locally (`client.key`) and submit a **Certificate Signing Request (CSR)** to the Master.
-* **Master-Authoritative Nodegroups:** Group membership (used for `@group` targeting, `top.pps`, and group Pillars) is defined on the Master in `groups.yaml` (or `nodegroups` in `pepper-master.yaml`), preventing compromised minions from escalating into other groups.
-* **Hybrid Enrollment & Master Fingerprint Pinning:**
-  * *Manual Approval (Default):* Leave `enroll_token` empty. Incoming CSRs are validated, rate-limited, and queued in `pending/` until approved with `pepper key accept <minion_id>`. Use `pepper key finger` and `master_finger` in `pepper-minion.yaml` to pin the Master's Root CA SHA-256 fingerprint (preventing MITM attacks even over HTTP).
-  * *Zero-Touch Auto-Enrollment:* Set a shared `enroll_token` (with `enroll_tls: true` recommended) on Master and Minions for automated provisioning.
+* **Exact Certificate Verification & Live Revocation:** Every mTLS connection checks an exact byte-for-byte match against `accepted/<minion_id>.crt`, and `pepper key reject <minion_id>` immediately terminates active sessions.
+* **Private Keys Never Leave the Node:** Minions generate their own 2048-bit RSA private key locally (`client.key`) and submit a **Certificate Signing Request (CSR)** to the Master.
+* **Master-Authoritative Nodegroups:** Group membership (for `@group` targeting, `top.pps`, and group Pillars) is defined on the Master in `groups.yaml` (or `nodegroups:` in `pepper-master.yaml`), hot-reloaded on every request. Compromised minions cannot self-assign into other groups.
+* **Hybrid Enrollment & `master_finger` Pinning:**
+  * *Manual Approval (Default):* Leave `enroll_token` empty. Incoming CSRs are signature-validated, rate-limited, and queued in `pending/` until approved with `pepper key accept <minion_id>`. Run `pepper key finger` on the Master and set `master_finger` in `pepper-minion.yaml` to pin the Master Root CA's SHA-256 fingerprint (prevents MITM even over HTTP).
+  * *Zero-Touch Auto-Enrollment:* Set a shared `enroll_token` on Master and Minions, and enable `enroll_tls: true` on the Master (`https://` in `enroll_url`) to encrypt the token in transit.
+* **Hardened Local Control Socket:** Created at `/run/pepper/pepper.sock` (`0700` directory, `0600` socket) by default; customizable via `socket_path` in `pepper-master.yaml` or `PEPPER_SOCKET`.
 
-## Building
+## Building & Testing
 
-Requires Go 1.21+.
+Requires **Go 1.21+**.
 
 ```bash
-go mod tidy
+# Run static checks and test suite (with race detector on Linux/macOS)
+go vet ./...
+go test -v -race ./...
 ```
 
 Use the included cross-compilation scripts (`build.ps1` for Windows, `build.sh` for Linux, `build.zsh` for macOS) or build manually:
@@ -40,13 +45,33 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/amd64/pepper-minion ./cmd
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/amd64/pepper-call ./cmd/pepper-call
 ```
 
+## Deployment Layout
+
+### Master (`/opt/pepper`)
+* Binaries: `/usr/local/bin/pepper-master`, `/usr/local/bin/pepper`
+* Config: `/opt/pepper/pepper-master.yaml` (from `cmd/master/pepper-master.yaml.example`)
+* Nodegroups: `/opt/pepper/groups.yaml` (from `cmd/master/groups.yaml.example`)
+* State tree: `/opt/pepper/states/` (`top.pps`, `*.pps`, and files referenced via `pepper://...`)
+* Pillars: `/opt/pepper/pillars/` (`common.yaml`, `groups/<group>.yaml`, `minions/<minion_id>.yaml`)
+* Auto-managed: `/opt/pepper/certs/` (`0700`), `/run/pepper/pepper.sock` (`0600`), and optional `log_file` (e.g. `/var/log/pepper/master.log`)
+
+### Minion (`/opt/pepper`)
+* Binaries: `/usr/local/bin/pepper-minion`, `/usr/local/bin/pepper-call`
+* Config: `/opt/pepper/pepper-minion.yaml` (from `cmd/minion/pepper-minion.yaml.example`)
+* Auto-managed: `/opt/pepper/certs/` (`client.key`, `client.crt`, `ca.crt`) and optional `log_file` (e.g. `/var/log/pepper/minion.log`)
+
 ## Quick Start
 
 1. Copy `cmd/master/pepper-master.yaml.example` to `/opt/pepper/pepper-master.yaml` and configure `cert_sans` with your Master's hostname/IP.
-2. (Optional) Copy `cmd/master/groups.yaml.example` to `/opt/pepper/groups.yaml` to define your Master-side nodegroups.
-3. Start `pepper-master`. It will initialize its Root CA and server certificate automatically.
-4. Copy `cmd/minion/pepper-minion.yaml.example` to `/opt/pepper/pepper-minion.yaml` on each target node and start `pepper-minion`.
-5. Approve the node on the Master (if not using `enroll_token`):
+2. Copy `cmd/master/groups.yaml.example` to `/opt/pepper/groups.yaml` and define your nodegroups (exact IDs or globs like `"web-*"`).
+3. Start `pepper-master` (auto-initializes Root CA and server certificate) and print the CA fingerprint:
+
+```bash
+pepper key finger
+```
+
+4. Copy `cmd/minion/pepper-minion.yaml.example` to `/opt/pepper/pepper-minion.yaml` on each target node, optionally paste the `master.ca` SHA-256 into `master_finger`, and start `pepper-minion`.
+5. Approve pending nodes on the Master (if using manual approval):
 
 ```bash
 pepper key list
@@ -57,29 +82,68 @@ pepper key accept web-01
 ## Common Commands
 
 ```bash
+# Key management
+pepper key list
+pepper key finger
+pepper key accept web-01
+pepper key reject web-01
+
 # Connectivity & versions
 pepper '*' test.ping
 pepper '*' test.version
 
-# Remote execution (by ID, wildcard, or @group)
+# Remote execution (by ID, wildcard, or Master-defined @group)
 pepper '@webservers' cmd.run "uptime"
 
-# State management (Master-pushed) & dry-run mode
+# State management (Master-pushed) & --test dry-run mode
 pepper 'web-01' state.apply webserver --test
 pepper 'web-01' state.apply webserver
 pepper '*' state.apply highstate
+pepper '*' state.highstate --test
 
 # Local on-demand execution (on the Minion)
 pepper-call state.apply highstate --test
 pepper-call state.apply highstate
 ```
 
-## Supported State Modules
+## State Modules & Example Manifest (`.pps`)
 
-* `pkg.installed` (`apt`, `pacman`, `dnf`, `apk`, supporting single `name` or bulk `pkgs` lists)
-* `file.managed` (atomic writes with Go `text/template` rendering from YAML Pillars)
-* `service.running` (`systemd`, with `watch` triggers for automatic reloads)
-* `cmd.run`
+* `pkg.installed` — `apt`, `pacman`, `dnf`, `apk` (supports single `name` or bulk `pkgs` lists)
+* `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, and binary file support
+* `service.running` — `systemd` active + enabled checks, with single or multi-file `watch` triggers for automatic `reload-or-restart`
+* `cmd.run` — arbitrary command execution (respects `--test`)
+
+```yaml
+install_nginx:
+  pkg.installed:
+    - pkgs:
+        - nginx
+
+nginx_main_conf:
+  file.managed:
+    - name: /etc/nginx/nginx.conf
+    - source: pepper://files/nginx.conf
+    - template: "true"
+    - mode: "0644"
+
+nginx_site_conf:
+  file.managed:
+    - name: /etc/nginx/conf.d/app.conf
+    - mode: "0644"
+    - content: |
+        # Managed by Pepper for {{ .minion_id }} (env: {{ .env }})
+
+ensure_nginx_running:
+  service.running:
+    - name: nginx
+    - watch:
+        - /etc/nginx/nginx.conf
+        - /etc/nginx/conf.d/app.conf
+```
+
+## Logging
+
+Both `pepper-master` and `pepper-minion` emit structured `log/slog` logs (`debug`, `info`, `warn`, `error`) to `stdout` (ready for `systemd`/`journalctl`). Set `log_file` in their respective YAML configs (e.g. `/var/log/pepper/master.log` or `/var/log/pepper/minion.log`) to simultaneously append logs to disk.
 
 ## License
 
