@@ -60,6 +60,20 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/amd64/pepper-call ./cmd/p
 * Config: `/opt/pepper/pepper-minion.yaml` (from `cmd/minion/pepper-minion.yaml.example`)
 * Auto-managed: `/opt/pepper/certs/` (`client.key`, `client.crt`, `ca.crt`) and optional `log_file` (e.g. `/var/log/pepper/minion.log`)
 
+### Running with `systemd`
+
+Sample unit files are included in `contrib/systemd/`:
+
+```bash
+# On the Master
+sudo cp contrib/systemd/pepper-master.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now pepper-master
+
+# On each Minion
+sudo cp contrib/systemd/pepper-minion.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now pepper-minion
+```
+
 ## Quick Start
 
 1. Copy `cmd/master/pepper-master.yaml.example` to `/opt/pepper/pepper-master.yaml` and configure `cert_sans` with your Master's hostname/IP.

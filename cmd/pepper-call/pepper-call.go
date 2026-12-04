@@ -19,7 +19,7 @@ import (
 	"pepper/internal/protocol"
 )
 
-var Version = "1.1.0"
+var Version = "1.2.0"
 
 func printHelp() {
 	fmt.Printf("Pepper Call v%s - Local/On-Demand Minion Execution Utility\n\n", Version)

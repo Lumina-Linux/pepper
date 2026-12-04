@@ -1,0 +1,18 @@
+[Unit]
+Description=Pepper Minion - Lightweight mTLS 1.3 Configuration Agent
+Documentation=https://github.com/Lumina-Linux/pepper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pepper
+ExecStart=/usr/local/bin/pepper-minion
+Restart=always
+RestartSec=5s
+
+LogsDirectory=pepper
+LogsDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
