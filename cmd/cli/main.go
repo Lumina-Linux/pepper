@@ -79,14 +79,23 @@ func main() {
 			printHelp()
 			os.Exit(1)
 		}
-		arg := ""
-		if len(os.Args) > 3 {
-			arg = strings.Join(os.Args[3:], " ")
+
+		var argParts []string
+		reqArgs := make(map[string]string)
+
+		for _, a := range os.Args[3:] {
+			if a == "--test" || a == "test=true" {
+				reqArgs["test"] = "true"
+			} else {
+				argParts = append(argParts, a)
+			}
 		}
+
 		req = CommandRequest{
 			Target:   os.Args[1],
 			Function: os.Args[2],
-			Arg:      arg,
+			Arg:      strings.Join(argParts, " "),
+			Args:     reqArgs,
 		}
 	}
 

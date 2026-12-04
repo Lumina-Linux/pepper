@@ -290,6 +290,8 @@ func startMinionDaemon(cfg MinionConfig) error {
 }
 
 func executeModule(minionID string, req CommandRequest) CommandResponse {
+	testMode := req.Args["test"] == "true"
+
 	switch req.Function {
 	case "test.ping":
 		return CommandResponse{MinionID: minionID, Output: "True"}
@@ -307,6 +309,14 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		}
 		if cmdStr == "" {
 			return CommandResponse{MinionID: minionID, Error: "cmd.run requires a command argument"}
+		}
+
+		if testMode {
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   fmt.Sprintf("[TEST] Would execute command: %s", cmdStr),
+				Changes:  map[string]string{"cmd": "would run"},
+			}
 		}
 
 		var cmd *exec.Cmd
@@ -380,6 +390,18 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 			}
 		}
 
+		if testMode {
+			changes := make(map[string]string, len(missing))
+			for _, p := range missing {
+				changes[p] = "would install"
+			}
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   fmt.Sprintf("[TEST] Would install packages: %s", strings.Join(missing, ", ")),
+				Changes:  changes,
+			}
+		}
+
 		// Instalar todos los faltantes en una sola llamada
 		var installCmd *exec.Cmd
 		switch pkgMgr {
@@ -426,6 +448,14 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 		isRunning := err == nil && strings.TrimSpace(string(out)) == "active"
 
 		if isRunning && shouldReload {
+			if testMode {
+				return CommandResponse{
+					MinionID: minionID,
+					Output:   fmt.Sprintf("[TEST] Would reload service '%s' due to watched change.", svcName),
+					Changes:  map[string]string{svcName: "would reload"},
+				}
+			}
+
 			reloadCmd := exec.Command("systemctl", "reload-or-restart", svcName)
 			reloadOut, reloadErr := reloadCmd.CombinedOutput()
 			if reloadErr != nil {
@@ -447,6 +477,14 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 				MinionID: minionID,
 				Output:   fmt.Sprintf("Service '%s' is already running. No changes.", svcName),
 				Changes:  map[string]string{},
+			}
+		}
+
+		if testMode {
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   fmt.Sprintf("[TEST] Would start and enable service '%s'.", svcName),
+				Changes:  map[string]string{svcName: "would start"},
 			}
 		}
 
@@ -477,9 +515,55 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 			return CommandResponse{MinionID: minionID, Error: "file.managed requires the 'name' argument"}
 		}
 
-		changed := false
 		existingContent, readErr := os.ReadFile(filePath)
-		if readErr != nil || string(existingContent) != content {
+		needsWrite := readErr != nil || string(existingContent) != content
+
+		var modeVal uint64
+		needsChmod := false
+		if modeStr != "" {
+			var err error
+			modeVal, err = strconv.ParseUint(modeStr, 8, 32)
+			if err != nil {
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Invalid file mode '%s': %v", modeStr, err)}
+			}
+			if info, err := os.Stat(filePath); err != nil || info.Mode().Perm() != os.FileMode(modeVal) {
+				needsChmod = true
+			}
+		}
+
+		uid, gid := -1, -1
+		if owner != "" {
+			u, err := user.Lookup(owner)
+			if err != nil {
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown user '%s': %v", owner, err)}
+			}
+			uid, _ = strconv.Atoi(u.Uid)
+		}
+		if group != "" {
+			g, err := user.LookupGroup(group)
+			if err != nil {
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown group '%s': %v", group, err)}
+			}
+			gid, _ = strconv.Atoi(g.Gid)
+		}
+
+		if testMode {
+			if !needsWrite && !needsChmod {
+				return CommandResponse{
+					MinionID: minionID,
+					Output:   fmt.Sprintf("File '%s' is already up to date. No changes.", filePath),
+					Changes:  map[string]string{},
+				}
+			}
+			return CommandResponse{
+				MinionID: minionID,
+				Output:   fmt.Sprintf("[TEST] Would update file '%s'.", filePath),
+				Changes:  map[string]string{filePath: "would update"},
+			}
+		}
+
+		changed := false
+		if needsWrite {
 			dir := filepath.Dir(filePath)
 			if err := os.MkdirAll(dir, 0755); err != nil {
 				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to create parent directories for %s: %v", filePath, err)}
@@ -490,35 +574,14 @@ func executeModule(minionID string, req CommandRequest) CommandResponse {
 			changed = true
 		}
 
-		if modeStr != "" {
-			modeVal, err := strconv.ParseUint(modeStr, 8, 32)
-			if err != nil {
-				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Invalid file mode '%s': %v", modeStr, err)}
+		if needsChmod {
+			if err := os.Chmod(filePath, os.FileMode(modeVal)); err != nil {
+				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to chmod %s: %v", filePath, err)}
 			}
-			if info, err := os.Stat(filePath); err == nil && info.Mode().Perm() != os.FileMode(modeVal) {
-				if err := os.Chmod(filePath, os.FileMode(modeVal)); err != nil {
-					return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to chmod %s: %v", filePath, err)}
-				}
-				changed = true
-			}
+			changed = true
 		}
 
 		if owner != "" || group != "" {
-			uid, gid := -1, -1
-			if owner != "" {
-				u, err := user.Lookup(owner)
-				if err != nil {
-					return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown user '%s': %v", owner, err)}
-				}
-				uid, _ = strconv.Atoi(u.Uid)
-			}
-			if group != "" {
-				g, err := user.LookupGroup(group)
-				if err != nil {
-					return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Unknown group '%s': %v", group, err)}
-				}
-				gid, _ = strconv.Atoi(g.Gid)
-			}
 			if err := os.Chown(filePath, uid, gid); err != nil {
 				return CommandResponse{MinionID: minionID, Error: fmt.Sprintf("Failed to chown %s: %v", filePath, err)}
 			}

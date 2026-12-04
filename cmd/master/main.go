@@ -314,6 +314,14 @@ func handleKeyCommand(cfg MasterConfig, req CommandRequest) CommandResponse {
 		if !removedPending && !removedAccepted {
 			return CommandResponse{MinionID: "master", Error: fmt.Sprintf("No pending or accepted key found for '%s'", id)}
 		}
+
+		// Si el minion está conectado ahorita, le cerramos la puerta en la cara
+		minionsMutex.Lock()
+		if session, ok := connectedMinions[id]; ok {
+			session.Conn.Close()
+		}
+		minionsMutex.Unlock()
+
 		fmt.Printf("[-] Rejected/removed key for minion [%s]\n", id)
 		return CommandResponse{MinionID: "master", Output: fmt.Sprintf("Key for '%s' rejected/removed.", id)}
 
@@ -644,6 +652,10 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 						stepArgs[k] = v
 					}
 
+					if req.Args["test"] == "true" {
+						stepArgs["test"] = "true"
+					}
+
 					if step.Function == "service.running" && stepArgs["watch"] != "" {
 						watchTarget := stepArgs["watch"]
 						if _, changed := combinedChanges[watchTarget]; changed {
@@ -716,8 +728,41 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 
 func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	remoteAddr := conn.RemoteAddr().String()
-	reader := bufio.NewReader(conn)
 
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		conn.Close()
+		return
+	}
+	if err := tlsConn.Handshake(); err != nil {
+		fmt.Printf("[!] mTLS handshake failed from %s: %v\n", remoteAddr, err)
+		conn.Close()
+		return
+	}
+
+	state := tlsConn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		conn.Close()
+		return
+	}
+
+	// La identidad real siempre viene del certificado firmado, nunca del texto plano
+	minionID := sanitizeMinionID(state.PeerCertificates[0].Subject.CommonName)
+	if minionID == "" {
+		fmt.Printf("[!] Rejected minion with invalid certificate CN from %s\n", remoteAddr)
+		conn.Close()
+		return
+	}
+
+	// Verificación de revocación en caliente
+	acceptedPath := filepath.Join(cfg.CertDir, "accepted", minionID+".crt")
+	if _, err := os.Stat(acceptedPath); os.IsNotExist(err) {
+		fmt.Printf("[!] Rejected revoked/unaccepted minion [%s] from %s\n", minionID, remoteAddr)
+		conn.Close()
+		return
+	}
+
+	reader := bufio.NewReader(conn)
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		conn.Close()
@@ -731,11 +776,8 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 		payload := strings.TrimPrefix(cleanLine, "FETCH_PLAN:")
 		parts := strings.SplitN(payload, "|", 3)
 
-		var reqID, stateArg string
+		var stateArg string
 		var reqGroups []string
-		if len(parts) >= 1 {
-			reqID = strings.TrimSpace(parts[0])
-		}
 		if len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
 			for _, g := range strings.Split(parts[1], ",") {
 				if cleanG := strings.TrimSpace(g); cleanG != "" {
@@ -747,7 +789,8 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 			stateArg = strings.TrimSpace(parts[2])
 		}
 
-		steps, err := buildStateSteps(cfg, reqID, reqGroups, stateArg)
+		// Usamos minionID del certificado, no el que venga en el payload
+		steps, err := buildStateSteps(cfg, minionID, reqGroups, stateArg)
 		var planResp PlanFetchResponse
 		if err != nil {
 			planResp.Error = err.Error()
@@ -758,27 +801,20 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 		respBytes, _ := json.Marshal(planResp)
 		respBytes = append(respBytes, '\n')
 		conn.Write(respBytes)
-		fmt.Printf("[*] Served rendered plan [%s] for minion [%s] via mTLS (%s)\n", stateArg, reqID, remoteAddr)
+		fmt.Printf("[*] Served rendered plan [%s] for minion [%s] via mTLS (%s)\n", stateArg, minionID, remoteAddr)
 		return
 	}
 
-	minionID := "unknown"
 	var minionGroups []string
-
 	if strings.HasPrefix(cleanLine, "REGISTER:") {
 		regData := strings.TrimSpace(strings.TrimPrefix(cleanLine, "REGISTER:"))
 		parts := strings.SplitN(regData, "|", 2)
-		minionID = strings.TrimSpace(parts[0])
 		if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
 			for _, g := range strings.Split(parts[1], ",") {
 				if cleanG := strings.TrimSpace(g); cleanG != "" {
 					minionGroups = append(minionGroups, cleanG)
 				}
 			}
-		}
-	} else {
-		if state := conn.(*tls.Conn).ConnectionState(); len(state.PeerCertificates) > 0 {
-			minionID = state.PeerCertificates[0].Subject.CommonName
 		}
 	}
 
