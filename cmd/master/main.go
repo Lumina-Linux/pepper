@@ -63,7 +63,7 @@ import (
 	"pepper/internal/protocol"
 )
 
-var Version = "1.3.0"
+var Version = "1.3.1"
 
 const (
 	configPath        = "pepper-master.yaml"
@@ -925,20 +925,38 @@ func parseTopPPS(content, minionID string, groups []string) ([]string, error) {
 // parsePPSManifest parses a rendered .pps YAML state manifest into an ordered
 // slice of StateSteps, preserving declaration order and watch dependencies.
 func parsePPSManifest(content string) ([]protocol.StateStep, error) {
+	_, steps, err := parsePPSManifestWithIncludes(content)
+	return steps, err
+}
+
+// parsePPSManifestWithIncludes parses both top-level `include:` lists and state
+// blocks from a rendered .pps YAML manifest.
+func parsePPSManifestWithIncludes(content string) ([]string, []protocol.StateStep, error) {
 	var root yaml.Node
 	if err := yaml.Unmarshal([]byte(content), &root); err != nil {
-		return nil, fmt.Errorf("invalid .pps YAML: %v", err)
+		return nil, nil, fmt.Errorf("invalid .pps YAML: %v", err)
 	}
 	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-		return nil, nil
+		return nil, nil, nil
 	}
 
+	var includes []string
 	var steps []protocol.StateStep
 	topMap := root.Content[0]
 
 	for i := 0; i < len(topMap.Content)-1; i += 2 {
 		stateID := strings.TrimSpace(topMap.Content[i].Value)
 		stateBlock := topMap.Content[i+1]
+
+		if stateID == "include" && stateBlock.Kind == yaml.SequenceNode {
+			for _, incNode := range stateBlock.Content {
+				if inc := strings.TrimSpace(incNode.Value); inc != "" {
+					includes = append(includes, inc)
+				}
+			}
+			continue
+		}
+
 		if stateBlock.Kind != yaml.MappingNode {
 			continue
 		}
@@ -1004,7 +1022,7 @@ func parsePPSManifest(content string) ([]protocol.StateStep, error) {
 		}
 	}
 
-	return steps, nil
+	return includes, steps, nil
 }
 
 // decodeGrainsPayload base64-decodes and unmarshals a minion's JSON grains payload,
@@ -1056,26 +1074,50 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 	}
 
 	var steps []protocol.StateStep
-	for _, stateName := range stateNames {
+	visited := make(map[string]bool)
+	inStack := make(map[string]bool)
+	var stack []string
+
+	var loadState func(stateName string) error
+	loadState = func(stateName string) error {
 		cleanState := strings.TrimSuffix(strings.TrimSpace(stateName), ".pps")
+		if cleanState == "" {
+			return nil
+		}
+		if inStack[cleanState] {
+			return fmt.Errorf("circular include detected: %s -> %s", strings.Join(stack, " -> "), cleanState)
+		}
+		if visited[cleanState] {
+			return nil
+		}
+
 		ppsPath, err := safeJoinUnderRoot(cfg.StateTree, cleanState+".pps")
 		if err != nil {
-			return nil, fmt.Errorf("invalid state name %q: %v", stateName, err)
+			return fmt.Errorf("invalid state name %q: %v", stateName, err)
 		}
 
 		rawContent, err := os.ReadFile(ppsPath)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read state manifest %s: %v", ppsPath, err)
+			return fmt.Errorf("failed to read state manifest %s: %v", ppsPath, err)
 		}
 
 		renderedPPS, err := renderTemplate(string(rawContent), pillarData)
 		if err != nil {
-			return nil, fmt.Errorf("failed to render state %s: %v", cleanState, err)
+			return fmt.Errorf("failed to render state %s: %v", cleanState, err)
 		}
 
-		parsedSteps, err := parsePPSManifest(renderedPPS)
+		includes, parsedSteps, err := parsePPSManifestWithIncludes(renderedPPS)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse state %s: %v", cleanState, err)
+			return fmt.Errorf("failed to parse state %s: %v", cleanState, err)
+		}
+
+		inStack[cleanState] = true
+		stack = append(stack, cleanState)
+
+		for _, inc := range includes {
+			if err := loadState(inc); err != nil {
+				return err
+			}
 		}
 
 		for _, step := range parsedSteps {
@@ -1087,12 +1129,12 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 			if step.Function == "file.managed" && stepArgs["source"] != "" {
 				fileBytes, err := readStateTreeFile(cfg.StateTree, stepArgs["source"])
 				if err != nil {
-					return nil, err
+					return err
 				}
 				if stepArgs["template"] == "true" {
 					renderedFile, err := renderTemplate(string(fileBytes), pillarData)
 					if err != nil {
-						return nil, fmt.Errorf("failed to render file %s: %v", stepArgs["source"], err)
+						return fmt.Errorf("failed to render file %s: %v", stepArgs["source"], err)
 					}
 					stepArgs["content"] = renderedFile
 				} else if !utf8.Valid(fileBytes) {
@@ -1110,6 +1152,17 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 				Args:     stepArgs,
 				Watch:    step.Watch,
 			})
+		}
+
+		stack = stack[:len(stack)-1]
+		delete(inStack, cleanState)
+		visited[cleanState] = true
+		return nil
+	}
+
+	for _, stateName := range stateNames {
+		if err := loadState(stateName); err != nil {
+			return nil, err
 		}
 	}
 

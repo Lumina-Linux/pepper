@@ -350,6 +350,66 @@ host_info:
 	}
 }
 
+func TestBuildStateStepsIncludesDedupAndCycleDetection(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	// Diamond include graph: web -> [base, tls], tls -> [base]
+	_ = os.WriteFile(filepath.Join(stateDir, "base.pps"), []byte(`
+base_step:
+  cmd.run:
+    - name: echo base
+`), 0644)
+	_ = os.WriteFile(filepath.Join(stateDir, "tls.pps"), []byte(`
+include:
+  - base
+
+tls_step:
+  cmd.run:
+    - name: echo tls
+`), 0644)
+	_ = os.WriteFile(filepath.Join(stateDir, "web.pps"), []byte(`
+include:
+  - base
+  - tls
+
+web_step:
+  cmd.run:
+    - name: echo web
+`), 0644)
+
+	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
+	steps, err := buildStateSteps(cfg, "web-01", nil, nil, "web")
+	if err != nil {
+		t.Fatalf("buildStateSteps with includes failed: %v", err)
+	}
+
+	var gotIDs []string
+	for _, s := range steps {
+		gotIDs = append(gotIDs, s.ID)
+	}
+	wantIDs := []string{"base_step", "tls_step", "web_step"}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("include resolution order/dedup mismatch: got %v, want %v", gotIDs, wantIDs)
+	}
+
+	// Circular include: cycle_a -> cycle_b -> cycle_a
+	_ = os.WriteFile(filepath.Join(stateDir, "cycle_a.pps"), []byte("include:\n  - cycle_b\n"), 0644)
+	_ = os.WriteFile(filepath.Join(stateDir, "cycle_b.pps"), []byte("include:\n  - cycle_a\n"), 0644)
+	if _, err := buildStateSteps(cfg, "web-01", nil, nil, "cycle_a"); err == nil || !strings.Contains(err.Error(), "circular include") {
+		t.Fatalf("expected circular include error, got: %v", err)
+	}
+
+	// Path traversal in include must be rejected
+	_ = os.WriteFile(filepath.Join(stateDir, "evil_inc.pps"), []byte("include:\n  - ../outside\n"), 0644)
+	if _, err := buildStateSteps(cfg, "web-01", nil, nil, "evil_inc"); err == nil {
+		t.Fatal("expected error for path traversal in include")
+	}
+}
+
 func TestHandleEnrollmentHTTPValidationAndKeyBinding(t *testing.T) {
 	certDir := t.TempDir()
 	cfg := MasterConfig{

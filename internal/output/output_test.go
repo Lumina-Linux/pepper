@@ -129,4 +129,22 @@ func TestRenderStateRunPlainAndColored(t *testing.T) {
 	if !strings.Contains(colorOut, ansiBoldCyan) || !strings.Contains(colorOut, ansiGreen) || !strings.Contains(colorOut, ansiBoldRed) {
 		t.Fatalf("expected ANSI color codes in colored output:\n%q", colorOut)
 	}
+
+	// Verify inline diff rendering colorizes + (green), - (red), @@ (cyan)
+	var diffBuf bytes.Buffer
+	colorRenderer.RenderStateRun(&diffBuf, "web-01", []protocol.StateResult{{
+		ID:       "conf",
+		Function: "file.managed",
+		Result:   true,
+		Changed:  true,
+		Comment:  "File updated",
+		Changes: map[string]string{
+			"/etc/app.conf": "updated",
+			"diff":          "--- old\n+++ new\n@@ -1,1 +1,1 @@\n-old=1\n+new=2",
+		},
+	}}, "")
+	diffOut := diffBuf.String()
+	if !strings.Contains(diffOut, ansiGreen+"+new=2") || !strings.Contains(diffOut, ansiBoldRed+"-old=1") {
+		t.Fatalf("expected colorized diff lines, got:\n%q", diffOut)
+	}
 }

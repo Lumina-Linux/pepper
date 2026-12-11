@@ -128,27 +128,32 @@ pepper-call state.apply highstate
 ## State Modules & Example Manifest (`.pps`)
 
 * `grains.items` / `grains.get` — inspect auto-detected host facts (`os`, `os_family`, `osrelease`, `arch`, `kernel`, `hostname`, `num_cpus`, `ipv4`) and optional custom `grains:` from `pepper-minion.yaml` (available in templates as `{{ .grains.* }}`)
-* `pkg.installed` — `apt`, `pacman`, `dnf`, `apk` (supports single `name` or bulk `pkgs` lists)
-* `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, and binary file support
-* `service.running` — `systemd` active + enabled checks, with single or multi-file `watch` triggers for automatic `reload-or-restart`
-* `cmd.run` — arbitrary command execution (respects `--test`)
+* `pkg.installed` / `pkg.removed` / `pkg.latest` — `apt`, `pacman`, `dnf`, `apk` (supports single `name` or bulk `pkgs` lists)
+* `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, binary file support, and colorized unified diffs (set `show_changes: "false"` to suppress diffs for secrets)
+* `file.directory` / `file.absent` / `file.symlink` — idempotent directory, cleanup, and symlink management
+* `service.running` / `service.dead` — `systemd` active + enabled checks, with single or multi-file `watch` triggers for automatic `reload-or-restart`
+* `user.present` / `user.absent` & `ssh_auth.present` / `ssh_auth.absent` — system user management and idempotent `authorized_keys` handling
+* `cron.present` / `cron.absent` — marker-tracked per-user crontab entries (`minute`, `hour`, `daymonth`, `month`, `dayweek`, or `schedule`)
+* `cmd.run` — command execution with idempotency guards (`creates`, `unless`, `onlyif`), `cwd`, and `--test` support
+* **State composition (`include:`):** `.pps` manifests support top-level `include:` lists with automatic deduplication and cycle detection.
 
 > **State Concurrency & Queueing (`queue=True` / `--queue`):** By default, concurrent `state.apply` / `state.highstate` runs targeting the same Minion (from Master pushes or local `pepper-call` runs) fail fast to prevent conflicting package/file changes. Pass `queue=True` (or `--queue`) to wait in queue and execute automatically once the active state run finishes.
 >
 > **Compact Colorized Summaries:** Both `pepper` and `pepper-call` render concise SaltStack-style state summaries with per-step timing, `Succeeded`/`Failed` counters, and automatic ANSI colors (cyan host headers, green unchanged, cyan changed, yellow dry-run/warnings, red failures with trimmed error tails). Colors disable automatically when piped or when `NO_COLOR` / `--no-color` is set (force with `FORCE_COLOR=1`).
 
 ```yaml
+include:
+  - base
+
 install_nginx:
   pkg.installed:
     - pkgs:
         - nginx
 
-nginx_main_conf:
-  file.managed:
-    - name: /etc/nginx/nginx.conf
-    - source: pepper://files/nginx.conf
-    - template: "true"
-    - mode: "0644"
+nginx_conf_dir:
+  file.directory:
+    - name: /etc/nginx/conf.d
+    - mode: "0755"
 
 nginx_site_conf:
   file.managed:
@@ -156,6 +161,11 @@ nginx_site_conf:
     - mode: "0644"
     - content: |
         # Managed by Pepper for {{ .minion_id }} ({{ .grains.os }}/{{ .grains.arch }}, env: {{ .env }})
+
+init_dhparam:
+  cmd.run:
+    - name: openssl dhparam -out /etc/nginx/dhparam.pem 2048
+    - creates: /etc/nginx/dhparam.pem
 
 ensure_nginx_running:
   service.running:

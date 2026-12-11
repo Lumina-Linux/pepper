@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.3.0}"
+VERSION="${1:-1.3.1}"
 OUT="dist"
 LDFLAGS="-s -w -X main.Version=${VERSION}"
 

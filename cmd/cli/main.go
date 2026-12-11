@@ -33,7 +33,7 @@ import (
 	"pepper/internal/protocol"
 )
 
-var Version = "1.3.0"
+var Version = "1.3.1"
 
 const defaultSocketPath = "/run/pepper/pepper.sock"
 

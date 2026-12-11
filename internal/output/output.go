@@ -292,6 +292,13 @@ func (r *Renderer) RenderStateRun(w io.Writer, minionID string, states []protoco
 			keys := sortedMapKeys(st.Changes)
 			for _, k := range keys {
 				v := st.Changes[k]
+				if k == "diff" && strings.Contains(v, "\n") {
+					fmt.Fprintf(w, "      %s %s\n", r.paint(ansiDim, "↳"), r.paint(ansiDim, "diff:"))
+					for _, dline := range strings.Split(v, "\n") {
+						fmt.Fprintf(w, "          %s\n", r.colorizeDiffLine(dline))
+					}
+					continue
+				}
 				vColor := ansiCyan
 				if st.Test || strings.HasPrefix(v, "would ") {
 					vColor = ansiYellow
@@ -346,6 +353,21 @@ func (r *Renderer) RenderStateRun(w io.Writer, minionID string, states []protoco
 	fmt.Fprintf(w, "Total run time:   %s\n", formatDuration(totalMs))
 
 	return failed > 0 || topErr != ""
+}
+
+func (r *Renderer) colorizeDiffLine(line string) string {
+	switch {
+	case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
+		return r.paint(ansiDim, line)
+	case strings.HasPrefix(line, "@@"):
+		return r.paint(ansiCyan, line)
+	case strings.HasPrefix(line, "+"):
+		return r.paint(ansiGreen, line)
+	case strings.HasPrefix(line, "-"):
+		return r.paint(ansiBoldRed, line)
+	default:
+		return r.paint(ansiDim, line)
+	}
 }
 
 func sortedMapKeys(m map[string]string) []string {
