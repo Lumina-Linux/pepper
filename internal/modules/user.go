@@ -33,6 +33,7 @@ import (
 
 var validUnixNamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
+// readPasswdShell reads the login shell configured for username in /etc/passwd.
 func readPasswdShell(username string) string {
 	data, err := os.ReadFile("/etc/passwd")
 	if err != nil {
@@ -50,6 +51,8 @@ func readPasswdShell(username string) string {
 	return ""
 }
 
+// execUserPresent ensures a Unix user account exists with the requested home,
+// shell, UID/GID, and supplementary groups.
 func execUserPresent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	username := strings.TrimSpace(req.Args["name"])
 	if username == "" {
@@ -204,6 +207,7 @@ func execUserPresent(minionID string, req protocol.CommandRequest, testMode bool
 	}
 }
 
+// execUserAbsent ensures a Unix user account is removed if present.
 func execUserAbsent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	username := strings.TrimSpace(req.Args["name"])
 	if username == "" {
@@ -263,6 +267,7 @@ func sshKeyIdentity(line string) string {
 	return strings.TrimSpace(line)
 }
 
+// resolveAuthorizedKeysPath locates the target authorized_keys file and owning UID/GID.
 func resolveAuthorizedKeysPath(req protocol.CommandRequest) (authPath string, uid, gid int, err error) {
 	uid, gid = -1, -1
 	if override := strings.TrimSpace(req.Args["config"]); override != "" {
@@ -288,6 +293,7 @@ func resolveAuthorizedKeysPath(req protocol.CommandRequest) (authPath string, ui
 	return filepath.Join(u.HomeDir, ".ssh", "authorized_keys"), uid, gid, nil
 }
 
+// execSSHAuthPresent idempotently adds an SSH public key to a user's authorized_keys file.
 func execSSHAuthPresent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	pubKey := strings.TrimSpace(req.Args["name"])
 	if pubKey == "" {
@@ -355,6 +361,7 @@ func execSSHAuthPresent(minionID string, req protocol.CommandRequest, testMode b
 	}
 }
 
+// execSSHAuthAbsent idempotently removes an SSH public key from a user's authorized_keys file.
 func execSSHAuthAbsent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	pubKey := strings.TrimSpace(req.Args["name"])
 	if pubKey == "" {

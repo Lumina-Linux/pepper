@@ -40,6 +40,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -51,7 +52,7 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.3.2"
+var Version = "1.4.0"
 
 // main loads minion configuration, initializes logging, and runs the reconnect loop
 // (certificate enrollment + mTLS daemon) until interrupted by SIGINT or SIGTERM.
@@ -86,6 +87,14 @@ func main() {
 				slog.Warn("certificate enrollment pending or failed; retrying in 5s", "err", err)
 				time.Sleep(5 * time.Second)
 				continue
+			}
+
+			certPath := filepath.Join(cfg.CertDir, "client.crt")
+			if needs, exp, err := certNeedsRenewal(certPath, certRenewWindow); err == nil && needs {
+				slog.Info("client certificate expiring soon; attempting mTLS auto-renewal", "expires_at", exp.Format(time.RFC3339))
+				if rErr := renewClientCertificate(cfg); rErr != nil {
+					slog.Warn("certificate auto-renewal failed; continuing with existing cert", "err", rErr)
+				}
 			}
 
 			err := startMinionDaemon(cfg)
@@ -273,6 +282,122 @@ func ensureCertificates(cfg config.MinionConfig) error {
 	return nil
 }
 
+const certRenewWindow = 30 * 24 * time.Hour
+
+// certNeedsRenewal reports whether the client certificate at certPath expires within renewBefore.
+func certNeedsRenewal(certPath string, renewBefore time.Duration) (bool, time.Time, error) {
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return false, time.Time{}, fmt.Errorf("invalid PEM in %s", certPath)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	return time.Until(cert.NotAfter) <= renewBefore, cert.NotAfter, nil
+}
+
+// renewClientCertificate rotates the minion's private key and requests a newly signed
+// certificate from the Master over the existing authenticated mTLS 1.3 connection.
+func renewClientCertificate(cfg config.MinionConfig) error {
+	caPath := filepath.Join(cfg.CertDir, "ca.crt")
+	certPath := filepath.Join(cfg.CertDir, "client.crt")
+	keyPath := filepath.Join(cfg.CertDir, "client.key")
+
+	currentPair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return fmt.Errorf("failed to load current keypair for renewal: %w", err)
+	}
+	caCertBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return fmt.Errorf("failed to read ca.crt for renewal: %w", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caCertBytes) {
+		return fmt.Errorf("failed to parse ca.crt for renewal")
+	}
+
+	newKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return fmt.Errorf("failed to generate renewal private key: %w", err)
+	}
+	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: cfg.MinionID},
+	}, newKey)
+	if err != nil {
+		return fmt.Errorf("failed to create renewal CSR: %w", err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrBytes})
+
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 15 * time.Second},
+		Config: &tls.Config{
+			Certificates: []tls.Certificate{currentPair},
+			RootCAs:      caPool,
+			MinVersion:   tls.VersionTLS13,
+		},
+	}
+
+	masterAddr := fmt.Sprintf("%s:%d", cfg.MasterHost, cfg.MasterPort)
+	conn, err := dialer.Dial("tcp", masterAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to master for renewal: %w", err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	reqLine := fmt.Sprintf("RENEW_CERT:%s\n", base64.StdEncoding.EncodeToString(csrPEM))
+	if _, err := conn.Write([]byte(reqLine)); err != nil {
+		return fmt.Errorf("failed to send RENEW_CERT: %w", err)
+	}
+
+	respLine, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("failed to read renewal response: %w", err)
+	}
+
+	var enrollResp protocol.EnrollResponse
+	if err := json.Unmarshal([]byte(respLine), &enrollResp); err != nil {
+		return fmt.Errorf("invalid renewal response JSON: %w", err)
+	}
+
+	if _, err := verifyEnrolledCertificates([]byte(enrollResp.CA), []byte(enrollResp.Cert), cfg.MasterFinger); err != nil {
+		return fmt.Errorf("renewed certificate verification failed: %w", err)
+	}
+
+	newKeyPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(newKey),
+	})
+
+	// Write temp files and atomically swap key & cert into place.
+	tmpKey := keyPath + ".new"
+	tmpCert := certPath + ".new"
+	if err := os.WriteFile(tmpKey, newKeyPEM, 0600); err != nil {
+		return fmt.Errorf("failed to write renewed key: %w", err)
+	}
+	if err := os.WriteFile(tmpCert, []byte(enrollResp.Cert), 0644); err != nil {
+		_ = os.Remove(tmpKey)
+		return fmt.Errorf("failed to write renewed cert: %w", err)
+	}
+	if err := os.Rename(tmpKey, keyPath); err != nil {
+		_ = os.Remove(tmpKey)
+		_ = os.Remove(tmpCert)
+		return fmt.Errorf("failed to activate renewed key: %w", err)
+	}
+	if err := os.Rename(tmpCert, certPath); err != nil {
+		_ = os.Remove(tmpCert)
+		return fmt.Errorf("failed to activate renewed cert: %w", err)
+	}
+
+	slog.Info("client certificate renewed successfully over mTLS", "minion_id", cfg.MinionID)
+	return nil
+}
+
 // startMinionDaemon connects to pepper-master over mTLS 1.3, registers the minion
 // with its host grains, and loops to execute incoming CommandRequest payloads.
 func startMinionDaemon(cfg config.MinionConfig) error {
@@ -318,6 +443,7 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 
 	slog.Info("connected to master via mTLS 1.3", "addr", masterAddr)
 
+	var grainsMu sync.RWMutex
 	hostGrains := grains.Collect(cfg.MinionID, Version, cfg.Grains)
 	grainsB64 := ""
 	if grainsJSON, err := json.Marshal(hostGrains); err == nil {
@@ -329,8 +455,60 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 		return fmt.Errorf("error sending registration: %v", err)
 	}
 
+	stopRenewCheck := make(chan struct{})
+	defer close(stopRenewCheck)
+	go func() {
+		ticker := time.NewTicker(12 * time.Hour)
+		defer ticker.Stop()
+		certPath := filepath.Join(cfg.CertDir, "client.crt")
+		for {
+			select {
+			case <-stopRenewCheck:
+				return
+			case <-ticker.C:
+				if needs, exp, err := certNeedsRenewal(certPath, certRenewWindow); err == nil && needs {
+					slog.Info("client certificate expiring soon; renewing in background", "expires_at", exp.Format(time.RFC3339))
+					if err := renewClientCertificate(cfg); err != nil {
+						slog.Warn("background certificate renewal failed", "err", err)
+					} else {
+						// Close connection so the outer loop reconnects with the newly signed certificate.
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+		}
+	}()
+
 	reader := bufio.NewReader(conn)
 	lockPath := statelock.ResolvePath(cfg.StateLockPath)
+	var writeMu sync.Mutex
+
+	sendResponse := func(resp protocol.CommandResponse) {
+		respBytes, err := json.Marshal(resp)
+		if err != nil {
+			slog.Warn("error marshaling response", "err", err)
+			return
+		}
+		respBytes = append(respBytes, '\n')
+		writeMu.Lock()
+		_, err = conn.Write(respBytes)
+		writeMu.Unlock()
+		if err != nil {
+			slog.Warn("error sending response to master; closing tunnel", "err", err)
+			_ = conn.Close()
+		}
+	}
+
+	snapshotGrains := func() map[string]any {
+		grainsMu.RLock()
+		defer grainsMu.RUnlock()
+		cp := make(map[string]any, len(hostGrains))
+		for k, v := range hostGrains {
+			cp[k] = v
+		}
+		return cp
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -343,43 +521,54 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 			continue
 		}
 
-		slog.Info("executing module function", "function", req.Function, "test", req.Args["test"] == "true", "queue", req.Args["queue"] == "true")
-
-		var resp protocol.CommandResponse
-		if req.Function == "grains.refresh" || req.Function == "saltutil.refresh_grains" {
-			freshCfg := config.LoadMinionConfig(config.DefaultMinionConfigPath)
-			hostGrains = grains.Collect(cfg.MinionID, Version, freshCfg.Grains)
-			resp = protocol.CommandResponse{
-				MinionID: cfg.MinionID,
-				Output:   "Grains refreshed successfully.",
-				Grains:   hostGrains,
+		// Execute each incoming command concurrently so multiple requests multiplex
+		// cleanly over this single mTLS 1.3 connection via RequestID.
+		go func(r protocol.CommandRequest) {
+			if r.Function == "__pepper.heartbeat" {
+				slog.Debug("heartbeat received from master", "request_id", r.RequestID)
+				sendResponse(protocol.CommandResponse{
+					RequestID: r.RequestID,
+					MinionID:  cfg.MinionID,
+					Output:    "pong",
+				})
+				return
 			}
-		} else if req.Args["state_run"] == "true" {
-			queueMode := strings.EqualFold(req.Args["queue"], "true")
-			lock, lockErr := statelock.Acquire(lockPath, queueMode)
-			if lockErr != nil {
-				resp = protocol.CommandResponse{MinionID: cfg.MinionID, Error: lockErr.Error()}
+
+			slog.Info("executing module function", "function", r.Function, "request_id", r.RequestID, "test", r.Args["test"] == "true", "queue", r.Args["queue"] == "true")
+
+			var resp protocol.CommandResponse
+			if r.Function == "grains.refresh" || r.Function == "saltutil.refresh_grains" {
+				freshCfg := config.LoadMinionConfig(config.DefaultMinionConfigPath)
+				refreshed := grains.Collect(cfg.MinionID, Version, freshCfg.Grains)
+				grainsMu.Lock()
+				hostGrains = refreshed
+				grainsMu.Unlock()
+				resp = protocol.CommandResponse{
+					MinionID: cfg.MinionID,
+					Output:   "Grains refreshed successfully.",
+					Grains:   refreshed,
+				}
+			} else if r.Args["state_run"] == "true" {
+				queueMode := strings.EqualFold(r.Args["queue"], "true")
+				lock, lockErr := statelock.Acquire(lockPath, queueMode)
+				if lockErr != nil {
+					resp = protocol.CommandResponse{MinionID: cfg.MinionID, Error: lockErr.Error()}
+				} else {
+					resp = modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, snapshotGrains(), r)
+					lock.Release()
+				}
 			} else {
-				resp = modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, hostGrains, req)
-				lock.Release()
+				resp = modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, snapshotGrains(), r)
 			}
-		} else {
-			resp = modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, hostGrains, req)
-		}
 
-		if resp.Error != "" {
-			slog.Warn("module function failed", "function", req.Function, "err", resp.Error)
-		} else {
-			slog.Info("module function completed", "function", req.Function, "changes", len(resp.Changes))
-		}
+			resp.RequestID = r.RequestID
+			if resp.Error != "" {
+				slog.Warn("module function failed", "function", r.Function, "request_id", r.RequestID, "err", resp.Error)
+			} else {
+				slog.Info("module function completed", "function", r.Function, "request_id", r.RequestID, "changes", len(resp.Changes))
+			}
 
-		respBytes, err := json.Marshal(resp)
-		if err != nil {
-			return fmt.Errorf("error marshaling response: %v", err)
-		}
-		respBytes = append(respBytes, '\n')
-		if _, err := conn.Write(respBytes); err != nil {
-			return fmt.Errorf("error sending response to Master: %v", err)
-		}
+			sendResponse(resp)
+		}(req)
 	}
 }

@@ -148,3 +148,16 @@ func TestRenderStateRunPlainAndColored(t *testing.T) {
 		t.Fatalf("expected colorized diff lines, got:\n%q", diffOut)
 	}
 }
+
+func TestRenderJSON(t *testing.T) {
+	var buf bytes.Buffer
+	err := RenderJSON(&buf, []protocol.CommandResponse{
+		{MinionID: "web-01", Output: "True"},
+	})
+	if err != nil {
+		t.Fatalf("RenderJSON failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), `"minion_id": "web-01"`) || !strings.Contains(buf.String(), `"output": "True"`) {
+		t.Fatalf("unexpected JSON output:\n%s", buf.String())
+	}
+}

@@ -30,6 +30,7 @@ import (
 
 var validPkgPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.+:@=_-]*$`)
 
+// parsePackageList extracts and validates package names from pkgs, name, or arg.
 func parsePackageList(req protocol.CommandRequest) ([]string, error) {
 	rawList := req.Args["pkgs"]
 	if rawList == "" {
@@ -53,6 +54,7 @@ func parsePackageList(req protocol.CommandRequest) ([]string, error) {
 	return pkgs, nil
 }
 
+// detectPackageManager identifies the host's supported package manager (apt, pacman, dnf, apk).
 func detectPackageManager() string {
 	switch {
 	case lookPathOK("apt-get"):
@@ -68,11 +70,13 @@ func detectPackageManager() string {
 	}
 }
 
+// lookPathOK reports whether bin is available on the system PATH.
 func lookPathOK(bin string) bool {
 	_, err := exec.LookPath(bin)
 	return err == nil
 }
 
+// isPackageInstalled checks whether pkg is currently installed using pkgMgr.
 func isPackageInstalled(pkgMgr, pkg string) bool {
 	switch pkgMgr {
 	case "apt":
@@ -89,6 +93,7 @@ func isPackageInstalled(pkgMgr, pkg string) bool {
 	}
 }
 
+// getPackageVersion returns the currently installed version string for pkg, if available.
 func getPackageVersion(pkgMgr, pkg string) string {
 	switch pkgMgr {
 	case "apt":
@@ -118,6 +123,7 @@ func getPackageVersion(pkgMgr, pkg string) string {
 	return ""
 }
 
+// execPkgInstalled installs any requested packages that are not yet present on the host.
 func execPkgInstalled(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	pkgs, err := parsePackageList(req)
 	if err != nil {
@@ -189,6 +195,7 @@ func execPkgInstalled(minionID string, req protocol.CommandRequest, testMode boo
 	}
 }
 
+// execPkgRemoved uninstalls any requested packages that are currently present on the host.
 func execPkgRemoved(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	pkgs, err := parsePackageList(req)
 	if err != nil {
@@ -260,6 +267,8 @@ func execPkgRemoved(minionID string, req protocol.CommandRequest, testMode bool)
 	}
 }
 
+// execPkgLatest refreshes package metadata (unless refresh=false) and ensures
+// requested packages are installed at their latest available version.
 func execPkgLatest(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	pkgs, err := parsePackageList(req)
 	if err != nil {

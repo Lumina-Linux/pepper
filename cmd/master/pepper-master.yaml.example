@@ -1,5 +1,5 @@
 # ==============================================================================
-# Pepper Master Configuration (v1.3.2)
+# Pepper Master Configuration (v1.4.0)
 # Copy this file to /opt/pepper/pepper-master.yaml (or keep it next to the binary)
 # ==============================================================================
 
@@ -37,6 +37,16 @@ enroll_tls: false
 # Path to the local Unix control socket used by the `pepper` CLI.
 # Default: "/run/pepper/pepper.sock" (created with 0700 dir / 0600 socket)
 socket_path: "/run/pepper/pepper.sock"
+
+# Directory where the Master persists job execution history for `pepper jobs list`
+# and `pepper jobs lookup <jid>` (used by both synchronous and `--async` runs).
+# Default: "/var/cache/pepper/jobs"
+jobs_dir: "/var/cache/pepper/jobs"
+
+# Interval (in seconds) for application-level mTLS heartbeats to idle minions.
+# Detects silently dropped NAT/firewall connections promptly for `manage.status`.
+# Set to -1 to disable. Default: 30
+heartbeat_seconds: 30
 
 # Optional log file path (appended alongside stdout).
 # Leave empty ("") for stdout-only logging (e.g. systemd/journalctl).

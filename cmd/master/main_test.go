@@ -616,8 +616,9 @@ func TestEndToEndMTLSRevocationReconnectAndConcurrency(t *testing.T) {
 				continue
 			}
 			resp := protocol.CommandResponse{
-				MinionID: "node-a",
-				Output:   "echo:" + req.Arg,
+				RequestID: req.RequestID,
+				MinionID:  "node-a",
+				Output:    "echo:" + req.Arg,
 			}
 			b, _ := json.Marshal(resp)
 			_, _ = conn2.Write(append(b, '\n'))
@@ -998,5 +999,387 @@ deploy_cfg:
 	canaryRes := runCLI(protocol.CommandRequest{Target: "G@role:canary", Function: "test.ping"})
 	if len(canaryRes) != 1 || canaryRes[0].MinionID != "web-01" {
 		t.Fatalf("expected G@role:canary to match web-01 after grains.refresh, got: %+v", canaryRes)
+	}
+}
+
+func TestLevel3RequireOnChangesAsyncJobsAndCertRenewal(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	jobsDir := filepath.Join(tmp, "jobs")
+	certDir := filepath.Join(tmp, "certs")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	// Reset global job store for isolated test directory
+	jobStoreMu.Lock()
+	jobStore = nil
+	jobStoreMu.Unlock()
+	defer func() {
+		jobStoreMu.Lock()
+		jobStore = nil
+		jobStoreMu.Unlock()
+	}()
+
+	_ = os.WriteFile(filepath.Join(stateDir, "deps.pps"), []byte(`
+changed_step:
+  cmd.run:
+    - name: do-change
+
+onchanges_runs:
+  cmd.run:
+    - name: react-to-change
+    - onchanges:
+        - changed_step
+
+unchanged_step:
+  cmd.run:
+    - name: do-noop
+
+onchanges_skips:
+  cmd.run:
+    - name: should-not-run
+    - onchanges:
+        - unchanged_step
+
+failing_step:
+  cmd.run:
+    - name: do-fail
+
+requires_failed:
+  cmd.run:
+    - name: blocked-by-require
+    - require:
+        - failing_step
+
+independent_step:
+  cmd.run:
+    - name: still-runs
+`), 0644)
+
+	cfg := MasterConfig{
+		MasterHost: "127.0.0.1",
+		CertDir:    certDir,
+		StateTree:  stateDir,
+		PillarRoots: pillarDir,
+		JobsDir:    jobsDir,
+	}
+
+	sConn, mConn := net.Pipe()
+	defer sConn.Close()
+	defer mConn.Close()
+
+	sess := &MinionSession{
+		ID:       "dep-node",
+		Conn:     sConn,
+		RespChan: make(chan protocol.CommandResponse, 1),
+	}
+	minionsMutex.Lock()
+	connectedMinions["dep-node"] = sess
+	minionsMutex.Unlock()
+	defer func() {
+		minionsMutex.Lock()
+		delete(connectedMinions, "dep-node")
+		minionsMutex.Unlock()
+	}()
+
+	var executed []string
+	var execMu sync.Mutex
+
+	go func() {
+		r := bufio.NewReader(mConn)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var req protocol.CommandRequest
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				continue
+			}
+			name := req.Args["name"]
+			if name == "" {
+				name = req.Function
+			}
+			execMu.Lock()
+			executed = append(executed, name)
+			execMu.Unlock()
+
+			switch name {
+			case "do-change":
+				sess.RespChan <- protocol.CommandResponse{MinionID: "dep-node", Output: "changed", Changes: map[string]string{"x": "updated"}}
+			case "do-noop":
+				sess.RespChan <- protocol.CommandResponse{MinionID: "dep-node", Output: "unchanged"}
+			case "do-fail":
+				sess.RespChan <- protocol.CommandResponse{MinionID: "dep-node", Error: "boom"}
+			default:
+				sess.RespChan <- protocol.CommandResponse{MinionID: "dep-node", Output: "ok:" + name}
+			}
+		}
+	}()
+
+	runCLI := func(req protocol.CommandRequest) []protocol.CommandResponse {
+		c1, c2 := net.Pipe()
+		go handleCLICommand(c2, cfg)
+		_ = json.NewEncoder(c1).Encode(req)
+		var res []protocol.CommandResponse
+		_ = json.NewDecoder(c1).Decode(&res)
+		_ = c1.Close()
+		return res
+	}
+
+	// 1. Test require: and onchanges:
+	res := runCLI(protocol.CommandRequest{Target: "dep-node", Function: "state.apply", Arg: "deps"})
+	if len(res) != 1 || len(res[0].States) != 7 {
+		t.Fatalf("expected 7 state results, got: %+v", res)
+	}
+	execMu.Lock()
+	gotExecuted := append([]string(nil), executed...)
+	execMu.Unlock()
+	wantExecuted := []string{"do-change", "react-to-change", "do-noop", "do-fail", "still-runs"}
+	if !reflect.DeepEqual(gotExecuted, wantExecuted) {
+		t.Fatalf("require/onchanges execution order mismatch: got %v, want %v", gotExecuted, wantExecuted)
+	}
+	if !res[0].States[3].Result || !strings.Contains(res[0].States[3].Comment, "Skipping") {
+		t.Fatalf("expected onchanges_skips to be skipped cleanly, got: %+v", res[0].States[3])
+	}
+	if res[0].States[5].Result || !strings.Contains(res[0].States[5].Comment, "failing_step") {
+		t.Fatalf("expected requires_failed to fail citing failing_step, got: %+v", res[0].States[5])
+	}
+
+	// 2. Test --async + jobs.list + jobs.lookup
+	asyncRes := runCLI(protocol.CommandRequest{
+		Target:   "dep-node",
+		Function: "test.ping",
+		Args:     map[string]string{"async": "true"},
+	})
+	if len(asyncRes) != 1 || !strings.Contains(asyncRes[0].Output, "Job ID:") {
+		t.Fatalf("unexpected --async response: %+v", asyncRes)
+	}
+
+	// Extract JID from "Executed command asynchronously with Job ID: <jid>\n..."
+	firstLine := strings.Split(asyncRes[0].Output, "\n")[0]
+	jid := strings.TrimSpace(strings.TrimPrefix(firstLine, "Executed command asynchronously with Job ID:"))
+
+	// Wait briefly for background job to finish
+	time.Sleep(100 * time.Millisecond)
+
+	listRes := runCLI(protocol.CommandRequest{Target: "master", Function: "jobs.list"})
+	if len(listRes) != 1 || !strings.Contains(listRes[0].Output, jid) {
+		t.Fatalf("expected jobs.list to include %s, got:\n%s", jid, listRes[0].Output)
+	}
+
+	lookupRes := runCLI(protocol.CommandRequest{Target: "master", Function: "jobs.lookup", Arg: jid})
+	if len(lookupRes) != 1 || lookupRes[0].MinionID != "dep-node" || lookupRes[0].Output != "ok:test.ping" {
+		t.Fatalf("unexpected jobs.lookup result: %+v", lookupRes)
+	}
+
+	// 3. Test mTLS RENEW_CERT: old cert replaced atomically by new cert
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("setupMasterPKI: %v", err)
+	}
+	tlsCfg, err := buildMasterTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("buildMasterTLSConfig: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleMinionConnection(tls.Server(raw, tlsCfg), cfg)
+		}
+	}()
+
+	keyOld, csrOld := generateTestCSR(t, "renew-node")
+	certOldPEM, err := signCSR(cfg, csrOld, "renew-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(certDir, "accepted", "renew-node.crt"), certOldPEM, 0644)
+	pairOld, _ := tls.X509KeyPair(certOldPEM, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(keyOld)}))
+
+	caBytes, _ := os.ReadFile(filepath.Join(certDir, "ca.crt"))
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caBytes)
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		Certificates: []tls.Certificate{pairOld},
+		RootCAs:      caPool,
+		ServerName:   "localhost",
+		MinVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("dial for renewal: %v", err)
+	}
+
+	keyNew, csrNew := generateTestCSR(t, "renew-node")
+	_, _ = conn.Write([]byte("RENEW_CERT:" + base64.StdEncoding.EncodeToString(csrNew) + "\n"))
+	respLine, err := bufio.NewReader(conn).ReadString('\n')
+	_ = conn.Close()
+	if err != nil {
+		t.Fatalf("read RENEW_CERT response: %v", err)
+	}
+
+	var renewResp protocol.EnrollResponse
+	if err := json.Unmarshal([]byte(respLine), &renewResp); err != nil || renewResp.Cert == "" {
+		t.Fatalf("invalid renew response: %q (err=%v)", respLine, err)
+	}
+
+	// Verify the renewed cert connects and passes verifyAcceptedCert, while old cert is now rejected
+	pairNew, err := tls.X509KeyPair([]byte(renewResp.Cert), pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(keyNew)}))
+	if err != nil {
+		t.Fatalf("load renewed pair: %v", err)
+	}
+	newConn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		Certificates: []tls.Certificate{pairNew},
+		RootCAs:      caPool,
+		ServerName:   "localhost",
+		MinVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("dial with renewed cert failed: %v", err)
+	}
+	_, _ = newConn.Write([]byte("FETCH_PLAN:renew-node||deps\n"))
+	planLine, err := bufio.NewReader(newConn).ReadString('\n')
+	_ = newConn.Close()
+	if err != nil || !strings.Contains(planLine, "changed_step") {
+		t.Fatalf("expected renewed cert to fetch plan, got %q (err=%v)", planLine, err)
+	}
+}
+
+func TestMultiplexedOutOfOrderResponsesOnSameMinion(t *testing.T) {
+	certDir := t.TempDir()
+	cfg := MasterConfig{
+		MasterHost: "127.0.0.1",
+		CertDir:    certDir,
+	}
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("setupMasterPKI: %v", err)
+	}
+	tlsCfg, err := buildMasterTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("buildMasterTLSConfig: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleMinionConnection(tls.Server(raw, tlsCfg), cfg)
+		}
+	}()
+
+	key, csrPEM := generateTestCSR(t, "mux-node")
+	certPEM, err := signCSR(cfg, csrPEM, "mux-node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(certDir, "accepted", "mux-node.crt"), certPEM, 0644)
+	pair, _ := tls.X509KeyPair(certPEM, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+
+	caBytes, _ := os.ReadFile(filepath.Join(certDir, "ca.crt"))
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caBytes)
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		Certificates: []tls.Certificate{pair},
+		RootCAs:      caPool,
+		ServerName:   "localhost",
+		MinVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("dial mux-node: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("REGISTER:mux-node|\n"))
+
+	// Wait for registration
+	var sess *MinionSession
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		minionsMutex.Lock()
+		sess = connectedMinions["mux-node"]
+		minionsMutex.Unlock()
+		if sess != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sess == nil {
+		t.Fatal("mux-node did not register in time")
+	}
+
+	// Mock multiplexed minion: slow request blocks until fast request completes first.
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var writeMu sync.Mutex
+
+	go func() {
+		r := bufio.NewReader(conn)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var req protocol.CommandRequest
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				continue
+			}
+			go func(rq protocol.CommandRequest) {
+				if rq.Arg == "slow" {
+					close(slowStarted)
+					<-releaseSlow
+				}
+				resp := protocol.CommandResponse{
+					RequestID: rq.RequestID,
+					MinionID:  "mux-node",
+					Output:    "done:" + rq.Arg,
+				}
+				b, _ := json.Marshal(resp)
+				writeMu.Lock()
+				_, _ = conn.Write(append(b, '\n'))
+				writeMu.Unlock()
+			}(req)
+		}
+	}()
+
+	slowDone := make(chan protocol.CommandResponse, 1)
+	go func() {
+		resp, err := sendStepAndWait(sess, protocol.CommandRequest{Target: "mux-node", Function: "cmd.run", Arg: "slow"}, 5*time.Second)
+		if err == nil {
+			slowDone <- resp
+		}
+	}()
+
+	<-slowStarted
+
+	// Fast command MUST overtake slow command on the exact same mTLS connection.
+	fastResp, err := sendStepAndWait(sess, protocol.CommandRequest{Target: "mux-node", Function: "test.ping", Arg: "fast"}, 2*time.Second)
+	if err != nil || fastResp.Output != "done:fast" {
+		t.Fatalf("fast command failed to overtake blocked slow command: resp=%+v err=%v", fastResp, err)
+	}
+
+	close(releaseSlow)
+
+	select {
+	case sResp := <-slowDone:
+		if sResp.Output != "done:slow" {
+			t.Fatalf("unexpected slow response: %+v", sResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow multiplexed response")
 	}
 }

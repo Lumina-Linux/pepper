@@ -33,6 +33,7 @@ import (
 	"pepper/internal/protocol"
 )
 
+// lookupOwnerIDs resolves optional owner and group names into numeric UID/GID pairs.
 func lookupOwnerIDs(owner, group string) (uid, gid int, err error) {
 	uid, gid = -1, -1
 	if owner != "" {
@@ -58,6 +59,8 @@ func lookupOwnerIDs(owner, group string) (uid, gid int, err error) {
 	return uid, gid, nil
 }
 
+// execFileManaged atomically writes file content, enforces mode/ownership,
+// and emits a unified diff in Changes unless show_changes is set to false.
 func execFileManaged(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	filePath := req.Args["name"]
 	rawContent := req.Args["content"]
@@ -214,6 +217,7 @@ func execFileManaged(minionID string, req protocol.CommandRequest, testMode bool
 	}
 }
 
+// execFileDirectory ensures a directory exists with the desired permissions and ownership.
 func execFileDirectory(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	dirPath := req.Args["name"]
 	if dirPath == "" {
@@ -320,6 +324,7 @@ func execFileDirectory(minionID string, req protocol.CommandRequest, testMode bo
 	}
 }
 
+// execFileAbsent removes a file, symlink, or directory tree if it exists.
 func execFileAbsent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	target := req.Args["name"]
 	if target == "" {
@@ -358,6 +363,7 @@ func execFileAbsent(minionID string, req protocol.CommandRequest, testMode bool)
 	}
 }
 
+// execFileSymlink ensures a symbolic link exists pointing to target.
 func execFileSymlink(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	linkPath := req.Args["name"]
 	target := req.Args["target"]
@@ -416,6 +422,8 @@ func execFileSymlink(minionID string, req protocol.CommandRequest, testMode bool
 	}
 }
 
+// writeFileAtomic writes data to a temporary file in the target directory with
+// final permissions and ownership before atomically renaming it into place.
 func writeFileAtomic(filePath string, data []byte, perm os.FileMode, uid, gid int) error {
 	dir := filepath.Dir(filePath)
 	tmpFile, err := os.CreateTemp(dir, ".pepper-tmp-*")

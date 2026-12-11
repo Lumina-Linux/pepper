@@ -26,6 +26,7 @@ import (
 	"pepper/internal/protocol"
 )
 
+// serviceState queries systemd for a unit's active and enabled status.
 func serviceState(svcName string) (isRunning bool, isEnabled bool, enabledRaw string) {
 	checkCmd := exec.Command("systemctl", "is-active", "--", svcName)
 	out, err := checkCmd.CombinedOutput()
@@ -38,6 +39,8 @@ func serviceState(svcName string) (isRunning bool, isEnabled bool, enabledRaw st
 	return isRunning, isEnabled, enabledRaw
 }
 
+// execServiceRunning ensures a systemd service is active, enabled at boot, and
+// reloaded when triggered by a watched state change.
 func execServiceRunning(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	svcName := req.Args["name"]
 	if svcName == "" {
@@ -136,6 +139,7 @@ func execServiceRunning(minionID string, req protocol.CommandRequest, testMode b
 	}
 }
 
+// execServiceDead ensures a systemd service is stopped and disabled at boot.
 func execServiceDead(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	svcName := req.Args["name"]
 	if svcName == "" {

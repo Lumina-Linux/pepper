@@ -33,7 +33,7 @@ import (
 	"pepper/internal/protocol"
 )
 
-var Version = "1.3.2"
+var Version = "1.4.0"
 
 const defaultSocketPath = "/run/pepper/pepper.sock"
 
@@ -41,9 +41,10 @@ const defaultSocketPath = "/run/pepper/pepper.sock"
 func printHelp() {
 	fmt.Printf("Pepper CLI v%s - Master Control Utility\n\n", Version)
 	fmt.Println("Usage:")
-	fmt.Println("  pepper [-C] <target> <function> [argument] [--test] [--queue] [--batch N|N%] [--no-color]")
+	fmt.Println("  pepper [-C] <target> <function> [argument] [--test] [--queue] [--async] [--batch N|N%] [--out json] [--no-color]")
 	fmt.Println("  pepper key <list|accept|reject|finger> [minion_id]")
 	fmt.Println("  pepper manage <status|up|down>")
+	fmt.Println("  pepper jobs <list|lookup> [limit|jid]")
 	fmt.Println("\nTargets:")
 	fmt.Println("  '*'                  All connected minions")
 	fmt.Println("  '<minion_id|glob>'   Specific minion ID or glob (e.g. 'web-*')")
@@ -53,21 +54,26 @@ func printHelp() {
 	fmt.Println("\nOptions:")
 	fmt.Println("  --test, test=True    Dry-run mode (report changes without modifying target)")
 	fmt.Println("  --queue, queue=True  Wait in queue if another state run is already active")
+	fmt.Println("  --async              Run asynchronously and return a Job ID (JID) immediately")
 	fmt.Println("  -b, --batch <N|N%>   Execute in rolling batches (e.g. --batch 2 or --batch 25%)")
+	fmt.Println("  -o, --out <text|json> Output format (default: text)")
 	fmt.Println("  --no-color           Disable ANSI colors in output")
 	fmt.Println("  -v, --version        Show version and exit")
 	fmt.Println("  -h, --help           Show this help message")
 	fmt.Println("\nExamples:")
 	fmt.Println("  pepper manage status")
+	fmt.Println("  pepper jobs list")
+	fmt.Println("  pepper jobs lookup <jid>")
 	fmt.Println("  pepper key list")
 	fmt.Println("  pepper key finger")
 	fmt.Println("  pepper key accept web-01")
-	fmt.Println("  pepper '*' test.ping")
+	fmt.Println("  pepper '*' test.ping --out json")
 	fmt.Println("  pepper '*' grains.items")
 	fmt.Println("  pepper '*' grains.refresh")
 	fmt.Println("  pepper 'web-01' pillar.items")
 	fmt.Println("  pepper 'web-01' state.show_pps webserver")
 	fmt.Println("  pepper '@critical and G@os:debian and not infra' state.apply highstate --batch 2 --test")
+	fmt.Println("  pepper '*' state.apply highstate --async")
 	fmt.Println("  pepper '*' state.apply highstate queue=True")
 }
 
@@ -92,12 +98,13 @@ func resolveSocketPath(configPaths ...string) string {
 	return defaultSocketPath
 }
 
-// parseCommandArgs extracts --test/test=True, --queue/queue=True, -b/--batch,
-// and --no-color flags while respecting -- as a literal argument separator.
-func parseCommandArgs(rawArgs []string) (string, map[string]string, bool) {
+// parseCommandArgs extracts --test/test=True, --queue/queue=True, --async,
+// -b/--batch, -o/--out, and --no-color flags while respecting -- as a literal separator.
+func parseCommandArgs(rawArgs []string) (string, map[string]string, bool, string) {
 	var argParts []string
 	reqArgs := make(map[string]string)
 	noColor := false
+	outFormat := "text"
 	literalMode := false
 
 	for i := 0; i < len(rawArgs); i++ {
@@ -114,6 +121,10 @@ func parseCommandArgs(rawArgs []string) (string, map[string]string, bool) {
 			}
 			if lower == "--queue" || lower == "queue=true" {
 				reqArgs["queue"] = "true"
+				continue
+			}
+			if lower == "--async" || lower == "async=true" {
+				reqArgs["async"] = "true"
 				continue
 			}
 			if lower == "--no-color" {
@@ -135,11 +146,22 @@ func parseCommandArgs(rawArgs []string) (string, map[string]string, bool) {
 				reqArgs["batch"] = strings.TrimSpace(a[len("batch="):])
 				continue
 			}
+			if lower == "-o" || lower == "--out" {
+				if i+1 < len(rawArgs) {
+					i++
+					outFormat = strings.ToLower(strings.TrimSpace(rawArgs[i]))
+				}
+				continue
+			}
+			if strings.HasPrefix(lower, "--out=") {
+				outFormat = strings.ToLower(strings.TrimSpace(a[len("--out="):]))
+				continue
+			}
 		}
 		argParts = append(argParts, a)
 	}
 
-	return strings.Join(argParts, " "), reqArgs, noColor
+	return strings.Join(argParts, " "), reqArgs, noColor, outFormat
 }
 
 // main parses CLI arguments, sends the CommandRequest to pepper-master over the
@@ -171,21 +193,19 @@ func main() {
 
 	var req protocol.CommandRequest
 	noColor := false
-	if args[0] == "key" || args[0] == "manage" {
+	outFormat := "text"
+	if args[0] == "key" || args[0] == "manage" || args[0] == "jobs" {
 		if len(args) < 2 {
 			printHelp()
 			os.Exit(1)
 		}
+		argStr, _, nc, fmtOut := parseCommandArgs(args[2:])
+		noColor = nc
+		outFormat = fmtOut
 		req = protocol.CommandRequest{
 			Target:   "master",
 			Function: args[0] + "." + args[1],
-		}
-		for _, a := range args[2:] {
-			if strings.EqualFold(a, "--no-color") {
-				noColor = true
-			} else if req.Arg == "" {
-				req.Arg = a
-			}
+			Arg:      argStr,
 		}
 	} else {
 		if len(args) < 2 {
@@ -193,8 +213,9 @@ func main() {
 			os.Exit(1)
 		}
 
-		argStr, reqArgs, nc := parseCommandArgs(args[2:])
+		argStr, reqArgs, nc, fmtOut := parseCommandArgs(args[2:])
 		noColor = nc
+		outFormat = fmtOut
 
 		req = protocol.CommandRequest{
 			Target:   args[0],
@@ -222,6 +243,19 @@ func main() {
 	if err := json.NewDecoder(conn).Decode(&results); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed to read response from Master: %v\n", err)
 		os.Exit(1)
+	}
+
+	if outFormat == "json" {
+		if err := output.RenderJSON(os.Stdout, results); err != nil {
+			fmt.Fprintf(os.Stderr, "[!] Failed to encode JSON output: %v\n", err)
+			os.Exit(1)
+		}
+		for _, r := range results {
+			if r.Error != "" {
+				os.Exit(1)
+			}
+		}
+		return
 	}
 
 	renderer := output.NewRenderer(output.ShouldUseColor(noColor))

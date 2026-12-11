@@ -128,3 +128,40 @@ func TestEnsureCertificatesMasterFingerPinning(t *testing.T) {
 		t.Fatalf("expected client.crt to be saved: %v", statErr)
 	}
 }
+
+func TestCertNeedsRenewal(t *testing.T) {
+	caCert, caKey, _ := createTestCAAndSigner(t)
+	writeCertWithExpiry := func(after time.Duration) string {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := x509.Certificate{
+			SerialNumber: big.NewInt(99),
+			Subject:      pkix.Name{CommonName: "web-01"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(after),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, &tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(t.TempDir(), "client.crt")
+		_ = os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644)
+		return p
+	}
+
+	soonPath := writeCertWithExpiry(10 * 24 * time.Hour)
+	needs, _, err := certNeedsRenewal(soonPath, 30*24*time.Hour)
+	if err != nil || !needs {
+		t.Fatalf("expected cert expiring in 10d to need renewal, got needs=%v err=%v", needs, err)
+	}
+
+	freshPath := writeCertWithExpiry(300 * 24 * time.Hour)
+	needs, _, err = certNeedsRenewal(freshPath, 30*24*time.Hour)
+	if err != nil || needs {
+		t.Fatalf("expected cert expiring in 300d NOT to need renewal, got needs=%v err=%v", needs, err)
+	}
+}

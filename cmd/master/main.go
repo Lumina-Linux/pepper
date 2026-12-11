@@ -52,6 +52,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/template"
 	"time"
@@ -60,49 +61,96 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"pepper/internal/grains"
+	"pepper/internal/jobs"
 	"pepper/internal/logging"
 	"pepper/internal/output"
 	"pepper/internal/protocol"
 	"pepper/internal/targeting"
 )
 
-var Version = "1.3.2"
+var Version = "1.4.0"
 
 const (
 	configPath        = "pepper-master.yaml"
 	defaultSocketPath = "/run/pepper/pepper.sock"
-	maxControlLine    = 64 * 1024        // 64 KiB for REGISTER / FETCH_PLAN
+	maxControlLine    = 64 * 1024        // 64 KiB for REGISTER / FETCH_PLAN / RENEW_CERT
 	maxResponseLine   = 16 * 1024 * 1024 // 16 MiB for module responses
 	maxPendingCSRs    = 100              // Cap pending CSR files to prevent disk flooding
+	certRenewWindow   = 30 * 24 * time.Hour
 )
 
 // MasterConfig holds the YAML configuration for pepper-master.
 type MasterConfig struct {
-	MasterHost  string              `yaml:"master_host"`
-	MasterPort  int                 `yaml:"master_port"`
-	EnrollPort  int                 `yaml:"enroll_port"`
-	EnrollToken string              `yaml:"enroll_token"`
-	EnrollTLS   bool                `yaml:"enroll_tls"`
-	CertDir     string              `yaml:"cert_dir"`
-	StateTree   string              `yaml:"state_tree"`
-	PillarRoots string              `yaml:"pillar_roots"`
-	GroupsFile  string              `yaml:"groups_file"`
-	Nodegroups  map[string][]string `yaml:"nodegroups"`
-	SocketPath  string              `yaml:"socket_path"`
-	LogFile     string              `yaml:"log_file"`
-	LogLevel    string              `yaml:"log_level"`
-	CertSANs    []string            `yaml:"cert_sans"`
+	MasterHost       string              `yaml:"master_host"`
+	MasterPort       int                 `yaml:"master_port"`
+	EnrollPort       int                 `yaml:"enroll_port"`
+	EnrollToken      string              `yaml:"enroll_token"`
+	EnrollTLS        bool                `yaml:"enroll_tls"`
+	CertDir          string              `yaml:"cert_dir"`
+	StateTree        string              `yaml:"state_tree"`
+	PillarRoots      string              `yaml:"pillar_roots"`
+	GroupsFile       string              `yaml:"groups_file"`
+	Nodegroups       map[string][]string `yaml:"nodegroups"`
+	SocketPath       string              `yaml:"socket_path"`
+	JobsDir          string              `yaml:"jobs_dir"`
+	HeartbeatSeconds int                 `yaml:"heartbeat_seconds"`
+	LogFile          string              `yaml:"log_file"`
+	LogLevel         string              `yaml:"log_level"`
+	CertSANs         []string            `yaml:"cert_sans"`
 }
 
-// MinionSession represents an active mTLS connection and command channel for a connected minion.
+// MinionSession represents an active mTLS connection and multiplexed command channels for a connected minion.
 type MinionSession struct {
-	ID       string
-	Conn     net.Conn
-	GrainsMu sync.RWMutex
-	Grains   map[string]any
-	RespChan chan protocol.CommandResponse
-	ExecMu   sync.Mutex
-	StateMu  sync.Mutex
+	ID        string
+	Conn      net.Conn
+	GrainsMu  sync.RWMutex
+	Grains    map[string]any
+	WriteMu   sync.Mutex
+	PendingMu sync.Mutex
+	Pending   map[string]chan protocol.CommandResponse
+	Closed    bool
+	RespChan  chan protocol.CommandResponse // Fallback for legacy minions that do not echo request_id
+	StateMu   sync.Mutex
+}
+
+// closePending marks the session closed and unblocks all callers waiting on multiplexed responses.
+func (m *MinionSession) closePending() {
+	m.PendingMu.Lock()
+	defer m.PendingMu.Unlock()
+	if m.Closed {
+		return
+	}
+	m.Closed = true
+	for id, ch := range m.Pending {
+		close(ch)
+		delete(m.Pending, id)
+	}
+}
+
+// dispatchResponse routes an incoming CommandResponse to its matching request_id channel
+// (or to the legacy RespChan fallback when request_id is empty).
+func (m *MinionSession) dispatchResponse(resp protocol.CommandResponse) {
+	if resp.RequestID != "" {
+		m.PendingMu.Lock()
+		ch, ok := m.Pending[resp.RequestID]
+		if ok {
+			delete(m.Pending, resp.RequestID)
+		}
+		m.PendingMu.Unlock()
+		if ok {
+			select {
+			case ch <- resp:
+			default:
+			}
+			return
+		}
+	}
+	if m.RespChan != nil {
+		select {
+		case m.RespChan <- resp:
+		default:
+		}
+	}
 }
 
 // GetGrains returns a shallow snapshot of the minion's current host grains.
@@ -188,7 +236,25 @@ var (
 	connectedMinions = make(map[string]*MinionSession)
 	minionsMutex     sync.Mutex
 	enrollLimiter    = newEnrollRateLimiter(30, time.Minute)
+	jobStoreMu       sync.Mutex
+	jobStore         *jobs.Store
+	requestSeq       atomic.Uint64
 )
+
+// nextRequestID generates a process-unique request ID for mTLS tunnel multiplexing.
+func nextRequestID() string {
+	return fmt.Sprintf("r-%d", requestSeq.Add(1))
+}
+
+// getJobStore lazily initializes the persistent job cache for cfg.JobsDir.
+func getJobStore(cfg MasterConfig) *jobs.Store {
+	jobStoreMu.Lock()
+	defer jobStoreMu.Unlock()
+	if jobStore == nil {
+		jobStore = jobs.NewStore(cfg.JobsDir)
+	}
+	return jobStore
+}
 
 // main loads configuration, initializes PKI, starts the enrollment HTTP/HTTPS server,
 // CLI Unix control socket, and mTLS minion listener, and handles graceful shutdown.
@@ -1000,34 +1066,25 @@ func parsePPSManifestWithIncludes(content string) ([]string, []protocol.StateSte
 
 			args := make(map[string]string)
 			var watchTargets []string
+			var requireTargets []string
+			var onchangesTargets []string
 			if argsSeq.Kind == yaml.SequenceNode {
 				for _, item := range argsSeq.Content {
 					if item.Kind == yaml.MappingNode && len(item.Content) >= 2 {
 						k := item.Content[0].Value
 						valNode := item.Content[1]
-						if k == "watch" {
-							if valNode.Kind == yaml.SequenceNode {
-								for _, seqItem := range valNode.Content {
-									switch seqItem.Kind {
-									case yaml.ScalarNode:
-										if v := strings.TrimSpace(seqItem.Value); v != "" {
-											watchTargets = append(watchTargets, v)
-										}
-									case yaml.MappingNode:
-										// Support SaltStack-style entries like `- file: /etc/nginx/nginx.conf`
-										if len(seqItem.Content) >= 2 {
-											if v := strings.TrimSpace(seqItem.Content[1].Value); v != "" {
-												watchTargets = append(watchTargets, v)
-											}
-										}
-									}
-								}
-							} else if v := strings.TrimSpace(valNode.Value); v != "" {
-								watchTargets = append(watchTargets, v)
-							}
+						switch k {
+						case "watch":
+							watchTargets = append(watchTargets, parseRefListNode(valNode)...)
 							if len(watchTargets) > 0 {
 								args[k] = strings.Join(watchTargets, ",")
 							}
+							continue
+						case "require":
+							requireTargets = append(requireTargets, parseRefListNode(valNode)...)
+							continue
+						case "onchanges":
+							onchangesTargets = append(onchangesTargets, parseRefListNode(valNode)...)
 							continue
 						}
 
@@ -1047,15 +1104,42 @@ func parsePPSManifestWithIncludes(content string) ([]string, []protocol.StateSte
 			}
 
 			steps = append(steps, protocol.StateStep{
-				ID:       stateID,
-				Function: funcName,
-				Args:     args,
-				Watch:    watchTargets,
+				ID:        stateID,
+				Function:  funcName,
+				Args:      args,
+				Watch:     watchTargets,
+				Require:   requireTargets,
+				OnChanges: onchangesTargets,
 			})
 		}
 	}
 
 	return includes, steps, nil
+}
+
+// parseRefListNode extracts dependency references (watch/require/onchanges) from
+// either a scalar string, a plain YAML sequence, or SaltStack-style mapping items.
+func parseRefListNode(valNode *yaml.Node) []string {
+	var refs []string
+	if valNode.Kind == yaml.SequenceNode {
+		for _, seqItem := range valNode.Content {
+			switch seqItem.Kind {
+			case yaml.ScalarNode:
+				if v := strings.TrimSpace(seqItem.Value); v != "" {
+					refs = append(refs, v)
+				}
+			case yaml.MappingNode:
+				if len(seqItem.Content) >= 2 {
+					if v := strings.TrimSpace(seqItem.Content[1].Value); v != "" {
+						refs = append(refs, v)
+					}
+				}
+			}
+		}
+	} else if v := strings.TrimSpace(valNode.Value); v != "" {
+		refs = append(refs, v)
+	}
+	return refs
 }
 
 // decodeGrainsPayload base64-decodes and unmarshals a minion's JSON grains payload,
@@ -1179,11 +1263,13 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 			}
 
 			steps = append(steps, protocol.StateStep{
-				ID:       step.ID,
-				Function: step.Function,
-				Arg:      step.Arg,
-				Args:     stepArgs,
-				Watch:    step.Watch,
+				ID:        step.ID,
+				Function:  step.Function,
+				Arg:       step.Arg,
+				Args:      stepArgs,
+				Watch:     step.Watch,
+				Require:   step.Require,
+				OnChanges: step.OnChanges,
 			})
 		}
 
@@ -1202,33 +1288,53 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 	return steps, nil
 }
 
-// sendStepAndWait sends a single CommandRequest to a minion session and blocks
-// until a CommandResponse arrives, the minion disconnects, or timeout expires.
+// sendStepAndWait sends a single CommandRequest to a minion session tagged with a
+// unique request_id so multiple concurrent commands can multiplex over one mTLS tunnel.
 func sendStepAndWait(m *MinionSession, stepReq protocol.CommandRequest, timeout time.Duration) (protocol.CommandResponse, error) {
+	reqID := nextRequestID()
+	stepReq.RequestID = reqID
+
 	payload, err := json.Marshal(stepReq)
 	if err != nil {
 		return protocol.CommandResponse{}, fmt.Errorf("error marshaling command [%s]: %v", stepReq.Function, err)
 	}
 	payload = append(payload, '\n')
 
-	// Serialize the full write -> response cycle per minion to prevent concurrent CLI
-	// invocations from interleaving or stealing each other's responses.
-	m.ExecMu.Lock()
-	defer m.ExecMu.Unlock()
+	respCh := make(chan protocol.CommandResponse, 1)
 
-	select {
-	case <-m.RespChan:
-	default:
+	m.PendingMu.Lock()
+	if m.Closed {
+		m.PendingMu.Unlock()
+		return protocol.CommandResponse{}, fmt.Errorf("minion disconnected while executing [%s]", stepReq.Function)
 	}
+	if m.Pending == nil {
+		m.Pending = make(map[string]chan protocol.CommandResponse)
+	}
+	m.Pending[reqID] = respCh
+	m.PendingMu.Unlock()
 
-	if _, err := m.Conn.Write(payload); err != nil {
-		return protocol.CommandResponse{}, fmt.Errorf("error sending command [%s]: %v", stepReq.Function, err)
+	defer func() {
+		m.PendingMu.Lock()
+		delete(m.Pending, reqID)
+		m.PendingMu.Unlock()
+	}()
+
+	m.WriteMu.Lock()
+	_, writeErr := m.Conn.Write(payload)
+	m.WriteMu.Unlock()
+	if writeErr != nil {
+		return protocol.CommandResponse{}, fmt.Errorf("error sending command [%s]: %v", stepReq.Function, writeErr)
 	}
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	select {
+	case resp, ok := <-respCh:
+		if !ok {
+			return protocol.CommandResponse{}, fmt.Errorf("minion disconnected while executing [%s]", stepReq.Function)
+		}
+		return resp, nil
 	case resp, ok := <-m.RespChan:
 		if !ok {
 			return protocol.CommandResponse{}, fmt.Errorf("minion disconnected while executing [%s]", stepReq.Function)
@@ -1339,15 +1445,78 @@ func computeBatchSize(raw string, total int) (int, error) {
 	return n, nil
 }
 
+// handleJobsCommand serves Master job cache queries (jobs.list, jobs.lookup).
+func handleJobsCommand(cfg MasterConfig, req protocol.CommandRequest) []protocol.CommandResponse {
+	store := getJobStore(cfg)
+
+	switch req.Function {
+	case "jobs.list":
+		limit := 20
+		if n, err := strconv.Atoi(strings.TrimSpace(req.Arg)); err == nil && n > 0 {
+			limit = n
+		}
+		list := store.List(limit)
+		if len(list) == 0 {
+			return []protocol.CommandResponse{{MinionID: "master", Output: "(no jobs recorded)"}}
+		}
+		var out strings.Builder
+		out.WriteString("JID                   STATUS      FUNCTION             TARGET                 STARTED (UTC)\n")
+		for _, j := range list {
+			fn := j.Function
+			if j.Arg != "" {
+				fn = fn + " " + j.Arg
+			}
+			if len(fn) > 20 {
+				fn = fn[:17] + "..."
+			}
+			tgt := j.Target
+			if len(tgt) > 22 {
+				tgt = tgt[:19] + "..."
+			}
+			fmt.Fprintf(&out, "%-21s %-11s %-20s %-22s %s\n",
+				j.JID, j.Status, fn, tgt, j.StartedAt.Format("2006-01-02 15:04:05"))
+		}
+		return []protocol.CommandResponse{{MinionID: "master", Output: strings.TrimSpace(out.String())}}
+
+	case "jobs.lookup":
+		jid := strings.TrimSpace(req.Arg)
+		if jid == "" {
+			return []protocol.CommandResponse{{MinionID: "master", Error: "jobs.lookup requires a JID argument"}}
+		}
+		rec, ok := store.Get(jid)
+		if !ok {
+			return []protocol.CommandResponse{{MinionID: "master", Error: fmt.Sprintf("Job '%s' not found", jid)}}
+		}
+		if rec.Status == "running" {
+			return []protocol.CommandResponse{{
+				MinionID: "master",
+				Output:   fmt.Sprintf("Job %s is still running (function: %s, targets: %s, started: %s)", rec.JID, rec.Function, strings.Join(rec.Targets, ", "), rec.StartedAt.Format(time.RFC3339)),
+			}}
+		}
+		if len(rec.Results) == 0 {
+			return []protocol.CommandResponse{{
+				MinionID: "master",
+				Output:   fmt.Sprintf("Job %s finished with status '%s' and no minion results.", rec.JID, rec.Status),
+			}}
+		}
+		return rec.Results
+
+	default:
+		return []protocol.CommandResponse{{MinionID: "master", Error: "Unknown jobs command: " + req.Function}}
+	}
+}
+
 // formatShowPPS renders a compiled slice of StateSteps into human-readable YAML
 // (truncating large inline file payloads so plans remain easy to inspect).
 func formatShowPPS(steps []protocol.StateStep) string {
 	type displayStep struct {
-		ID       string            `yaml:"id,omitempty"`
-		Function string            `yaml:"function"`
-		Arg      string            `yaml:"arg,omitempty"`
-		Args     map[string]string `yaml:"args,omitempty"`
-		Watch    []string          `yaml:"watch,omitempty"`
+		ID        string            `yaml:"id,omitempty"`
+		Function  string            `yaml:"function"`
+		Arg       string            `yaml:"arg,omitempty"`
+		Args      map[string]string `yaml:"args,omitempty"`
+		Watch     []string          `yaml:"watch,omitempty"`
+		Require   []string          `yaml:"require,omitempty"`
+		OnChanges []string          `yaml:"onchanges,omitempty"`
 	}
 	view := make([]displayStep, 0, len(steps))
 	for _, s := range steps {
@@ -1360,11 +1529,13 @@ func formatShowPPS(steps []protocol.StateStep) string {
 			}
 		}
 		view = append(view, displayStep{
-			ID:       s.ID,
-			Function: s.Function,
-			Arg:      s.Arg,
-			Args:     argsCopy,
-			Watch:    s.Watch,
+			ID:        s.ID,
+			Function:  s.Function,
+			Arg:       s.Arg,
+			Args:      argsCopy,
+			Watch:     s.Watch,
+			Require:   s.Require,
+			OnChanges: s.OnChanges,
 		})
 	}
 	b, err := yaml.Marshal(view)
@@ -1394,6 +1565,12 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	if strings.HasPrefix(req.Function, "manage.") {
 		resp := handleManageCommand(cfg, req)
 		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{resp})
+		return
+	}
+
+	if strings.HasPrefix(req.Function, "jobs.") {
+		resps := handleJobsCommand(cfg, req)
+		_ = json.NewEncoder(cliConn).Encode(resps)
 		return
 	}
 
@@ -1463,8 +1640,28 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	isStateRun := req.Function == "state.apply" || req.Function == "state.highstate"
 	queueMode := strings.EqualFold(req.Args["queue"], "true")
 	testMode := strings.EqualFold(req.Args["test"], "true")
+	asyncMode := strings.EqualFold(req.Args["async"], "true")
 
-	slog.Info("dispatching command", "target", req.Target, "function", req.Function, "arg", req.Arg, "test", testMode, "queue", queueMode, "batch", req.Args["batch"], "matched_minions", len(targets))
+	jid := jobs.GenerateJID()
+	targetIDs := make([]string, len(targets))
+	for i, t := range targets {
+		targetIDs[i] = t.session.ID
+	}
+
+	store := getJobStore(cfg)
+	store.Create(jobs.JobRecord{
+		JID:       jid,
+		Target:    req.Target,
+		Function:  req.Function,
+		Arg:       req.Arg,
+		Args:      req.Args,
+		Async:     asyncMode,
+		Status:    "running",
+		StartedAt: time.Now().UTC(),
+		Targets:   targetIDs,
+	})
+
+	slog.Info("dispatching command", "jid", jid, "target", req.Target, "function", req.Function, "arg", req.Arg, "test", testMode, "queue", queueMode, "async", asyncMode, "batch", req.Args["batch"], "matched_minions", len(targets))
 
 	var resultsMu sync.Mutex
 
@@ -1521,6 +1718,7 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 
 		var combinedOutputs []string
 		combinedChanges := make(map[string]string)
+		failedRefs := make(map[string]bool)
 		var stateResults []protocol.StateResult
 		var stepError string
 
@@ -1550,6 +1748,45 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 
 		if stepError == "" {
 			for _, step := range steps {
+				if isStateRun {
+					// 1. Evaluate `require:` prerequisites.
+					if failedReq := protocol.FailedRequirement(step, failedRefs); failedReq != "" {
+						skipMsg := fmt.Sprintf("Prerequisite '%s' failed — skipped", failedReq)
+						stateResults = append(stateResults, protocol.StateResult{
+							ID:       step.ID,
+							Function: step.Function,
+							Name:     protocol.StepTargetName(step),
+							Result:   false,
+							Test:     testMode,
+							Comment:  skipMsg,
+						})
+						if step.ID != "" {
+							failedRefs[step.ID] = true
+						}
+						if tgt := protocol.StepTargetName(step); tgt != "" {
+							failedRefs[tgt] = true
+						}
+						if stepError == "" {
+							stepError = skipMsg
+						}
+						continue
+					}
+
+					// 2. Evaluate `onchanges:` triggers.
+					if !protocol.ShouldRunOnChanges(step, combinedChanges) {
+						stateResults = append(stateResults, protocol.StateResult{
+							ID:       step.ID,
+							Function: step.Function,
+							Name:     protocol.StepTargetName(step),
+							Result:   true,
+							Changed:  false,
+							Test:     testMode,
+							Comment:  "No watched prerequisites changed. Skipping.",
+						})
+						continue
+					}
+				}
+
 				stepArgs := make(map[string]string, len(step.Args))
 				for k, v := range step.Args {
 					stepArgs[k] = v
@@ -1602,11 +1839,31 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 				} else if resp.Output != "" {
 					combinedOutputs = append(combinedOutputs, resp.Output)
 				}
-				for k, v := range resp.Changes {
-					combinedChanges[k] = v
+
+				if len(resp.Changes) > 0 {
+					for k, v := range resp.Changes {
+						if k != "diff" {
+							combinedChanges[k] = v
+						}
+					}
+					if step.ID != "" {
+						combinedChanges[step.ID] = "changed"
+					}
 				}
+
 				if resp.Error != "" {
-					stepError = resp.Error
+					if stepError == "" {
+						stepError = resp.Error
+					}
+					if isStateRun {
+						if step.ID != "" {
+							failedRefs[step.ID] = true
+						}
+						if tgt := protocol.StepTargetName(step); tgt != "" {
+							failedRefs[tgt] = true
+						}
+						continue
+					}
 					break
 				}
 			}
@@ -1621,41 +1878,58 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		}
 	}
 
-	// Execute matched targets in sequential waves of size batchSize (rolling updates).
-	for start := 0; start < len(targets); start += batchSize {
-		end := start + batchSize
-		if end > len(targets) {
-			end = len(targets)
-		}
-		wave := targets[start:end]
-		if batchSize < len(targets) {
-			slog.Info("executing batch wave", "wave_start", start+1, "wave_end", end, "total", len(targets))
+	executeAllWaves := func() []protocol.CommandResponse {
+		var waveResults []protocol.CommandResponse
+		for start := 0; start < len(targets); start += batchSize {
+			end := start + batchSize
+			if end > len(targets) {
+				end = len(targets)
+			}
+			wave := targets[start:end]
+			if batchSize < len(targets) {
+				slog.Info("executing batch wave", "jid", jid, "wave_start", start+1, "wave_end", end, "total", len(targets))
+			}
+
+			var wg sync.WaitGroup
+			for _, target := range wave {
+				wg.Add(1)
+				go func(m *MinionSession, groups []string) {
+					defer wg.Done()
+					finalResp := runForTarget(m, groups)
+					resultsMu.Lock()
+					waveResults = append(waveResults, finalResp)
+					resultsMu.Unlock()
+				}(target.session, target.groups)
+			}
+			wg.Wait()
 		}
 
-		var wg sync.WaitGroup
-		for _, target := range wave {
-			wg.Add(1)
-			go func(m *MinionSession, groups []string) {
-				defer wg.Done()
-				finalResp := runForTarget(m, groups)
-				resultsMu.Lock()
-				results = append(results, finalResp)
-				resultsMu.Unlock()
-			}(target.session, target.groups)
+		sort.Slice(waveResults, func(i, j int) bool {
+			return waveResults[i].MinionID < waveResults[j].MinionID
+		})
+		store.Complete(jid, waveResults)
+
+		errCount := 0
+		for _, r := range waveResults {
+			if r.Error != "" {
+				errCount++
+			}
 		}
-		wg.Wait()
+		slog.Info("command completed", "jid", jid, "target", req.Target, "function", req.Function, "minions", len(waveResults), "errors", errCount)
+		return waveResults
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].MinionID < results[j].MinionID
-	})
-	errCount := 0
-	for _, r := range results {
-		if r.Error != "" {
-			errCount++
-		}
+	if asyncMode {
+		go executeAllWaves()
+		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{{
+			MinionID: "master",
+			Output: fmt.Sprintf("Executed command asynchronously with Job ID: %s\nTargeted minions: %s\nRun 'pepper jobs lookup %s' to view results.",
+				jid, strings.Join(targetIDs, ", "), jid),
+		}})
+		return
 	}
-	slog.Info("command completed", "target", req.Target, "function", req.Function, "minions", len(results), "errors", errCount)
+
+	results = executeAllWaves()
 	_ = json.NewEncoder(cliConn).Encode(results)
 }
 
@@ -1765,6 +2039,59 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 		return
 	}
 
+	if strings.HasPrefix(cleanLine, "RENEW_CERT:") {
+		defer conn.Close()
+		csrB64 := strings.TrimSpace(strings.TrimPrefix(cleanLine, "RENEW_CERT:"))
+		csrPEM, err := base64.StdEncoding.DecodeString(csrB64)
+		if err != nil {
+			slog.Warn("invalid base64 CSR in RENEW_CERT", "minion_id", minionID, "remote", remoteAddr)
+			return
+		}
+		newCertPEM, err := signCSR(cfg, csrPEM, minionID)
+		if err != nil {
+			slog.Warn("failed to sign renewal CSR", "minion_id", minionID, "err", err)
+			return
+		}
+		caCertBytes, err := os.ReadFile(filepath.Join(cfg.CertDir, "ca.crt"))
+		if err != nil {
+			return
+		}
+
+		// Atomically replace accepted/<minionID>.crt so revocation checks immediately use the renewed cert.
+		acceptedDir := filepath.Join(cfg.CertDir, "accepted")
+		acceptedPath := filepath.Join(acceptedDir, minionID+".crt")
+		tmp, err := os.CreateTemp(acceptedDir, ".renew-*")
+		if err != nil {
+			slog.Error("failed to create temp file for renewed cert", "minion_id", minionID, "err", err)
+			return
+		}
+		tmpName := tmp.Name()
+		if _, err := tmp.Write(newCertPEM); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return
+		}
+		_ = tmp.Close()
+		_ = os.Chmod(tmpName, 0644)
+		if err := os.Rename(tmpName, acceptedPath); err != nil {
+			_ = os.Remove(tmpName)
+			slog.Error("failed to persist renewed cert", "minion_id", minionID, "err", err)
+			return
+		}
+
+		respBytes, err := json.Marshal(protocol.EnrollResponse{
+			CA:   string(caCertBytes),
+			Cert: string(newCertPEM),
+		})
+		if err != nil {
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		_, _ = conn.Write(append(respBytes, '\n'))
+		slog.Info("renewed client certificate over mTLS", "minion_id", minionID, "remote", remoteAddr)
+		return
+	}
+
 	if !strings.HasPrefix(cleanLine, "REGISTER:") {
 		slog.Warn("rejected unexpected initial frame", "minion_id", minionID, "remote", remoteAddr)
 		_ = conn.Close()
@@ -1782,6 +2109,7 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 		ID:       minionID,
 		Conn:     conn,
 		Grains:   minionGrains,
+		Pending:  make(map[string]chan protocol.CommandResponse),
 		RespChan: make(chan protocol.CommandResponse, 1),
 	}
 
@@ -1795,12 +2123,19 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	groups := resolveGroupsForMinion(cfg, minionID)
 	slog.Info("minion connected via mTLS 1.3", "minion_id", minionID, "groups", groups, "remote", remoteAddr)
 
+	stopHeartbeat := make(chan struct{})
+	if cfg.HeartbeatSeconds > 0 {
+		go startSessionHeartbeat(session, time.Duration(cfg.HeartbeatSeconds)*time.Second, stopHeartbeat)
+	}
+
 	defer func() {
+		close(stopHeartbeat)
 		minionsMutex.Lock()
 		if connectedMinions[minionID] == session {
 			delete(connectedMinions, minionID)
 		}
 		minionsMutex.Unlock()
+		session.closePending()
 		close(session.RespChan)
 		_ = conn.Close()
 		slog.Info("minion disconnected", "minion_id", minionID)
@@ -1814,12 +2149,38 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 
 		var resp protocol.CommandResponse
 		if err := json.Unmarshal([]byte(respLine), &resp); err == nil {
-			select {
-			case session.RespChan <- resp:
-			default:
-			}
+			session.dispatchResponse(resp)
 		} else {
 			slog.Warn("unstructured message from minion", "minion_id", minionID, "msg", strings.TrimSpace(respLine))
+		}
+	}
+}
+
+// startSessionHeartbeat periodically probes a connected minion over its multiplexed
+// mTLS tunnel so silently dropped NAT/firewall connections are evicted promptly.
+func startSessionHeartbeat(m *MinionSession, interval time.Duration, stopCh <-chan struct{}) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			_, err := sendStepAndWait(m, protocol.CommandRequest{
+				Target:   m.ID,
+				Function: "__pepper.heartbeat",
+			}, 10*time.Second)
+			if err != nil {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				slog.Warn("minion heartbeat failed; closing stale connection", "minion_id", m.ID, "err", err)
+				_ = m.Conn.Close()
+				return
+			}
 		}
 	}
 }
@@ -1828,13 +2189,15 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 // applying sensible defaults for any omitted fields.
 func loadMasterConfig(path string) (MasterConfig, error) {
 	cfg := MasterConfig{
-		MasterHost:  "0.0.0.0",
-		MasterPort:  9000,
-		EnrollPort:  9001,
-		CertDir:     "/opt/pepper/certs",
-		StateTree:   "/opt/pepper/states",
-		PillarRoots: "/opt/pepper/pillars",
-		SocketPath:  defaultSocketPath,
+		MasterHost:       "0.0.0.0",
+		MasterPort:       9000,
+		EnrollPort:       9001,
+		CertDir:          "/opt/pepper/certs",
+		StateTree:        "/opt/pepper/states",
+		PillarRoots:      "/opt/pepper/pillars",
+		SocketPath:       defaultSocketPath,
+		JobsDir:          jobs.DefaultJobsDir,
+		HeartbeatSeconds: 30,
 	}
 
 	data, err := os.ReadFile(path)
@@ -1921,11 +2284,23 @@ func setupMasterPKI(cfg MasterConfig) error {
 		}
 	}
 
-	// 2. Ensure Server certificate exists (can be regenerated safely by deleting server.crt/server.key).
+	// 2. Ensure Server certificate exists and is not expiring within certRenewWindow
+	//    (can also be regenerated manually by deleting server.crt/server.key).
 	_, errServerCert := os.Stat(serverCertPath)
 	_, errServerKey := os.Stat(serverKeyPath)
 	if errServerCert == nil && errServerKey == nil {
-		return nil
+		if srvBytes, err := os.ReadFile(serverCertPath); err == nil {
+			if block, _ := pem.Decode(srvBytes); block != nil {
+				if srvCert, err := x509.ParseCertificate(block.Bytes); err == nil {
+					if time.Until(srvCert.NotAfter) > certRenewWindow {
+						return nil
+					}
+					slog.Info("server certificate expiring soon; auto-regenerating using existing Root CA", "expires_at", srvCert.NotAfter.Format(time.RFC3339))
+				}
+			}
+		} else {
+			return nil
+		}
 	}
 
 	serverPrivKey, err := rsa.GenerateKey(rand.Reader, 2048)

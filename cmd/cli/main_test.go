@@ -49,23 +49,23 @@ func TestResolveSocketPath(t *testing.T) {
 }
 
 func TestParseCommandArgs(t *testing.T) {
-	arg, opts, noColor := parseCommandArgs([]string{"highstate", "queue=True", "test=True"})
-	if arg != "highstate" || opts["queue"] != "true" || opts["test"] != "true" || noColor {
-		t.Fatalf("unexpected parse: arg=%q opts=%v noColor=%v", arg, opts, noColor)
+	arg, opts, noColor, outFmt := parseCommandArgs([]string{"highstate", "queue=True", "test=True"})
+	if arg != "highstate" || opts["queue"] != "true" || opts["test"] != "true" || noColor || outFmt != "text" {
+		t.Fatalf("unexpected parse: arg=%q opts=%v noColor=%v out=%q", arg, opts, noColor, outFmt)
 	}
 
-	arg2, opts2, noColor2 := parseCommandArgs([]string{"--queue", "webserver", "--test", "--batch", "25%", "--no-color"})
-	if arg2 != "webserver" || opts2["queue"] != "true" || opts2["test"] != "true" || opts2["batch"] != "25%" || !noColor2 {
-		t.Fatalf("unexpected parse2: arg=%q opts=%v noColor=%v", arg2, opts2, noColor2)
+	arg2, opts2, noColor2, outFmt2 := parseCommandArgs([]string{"--queue", "webserver", "--test", "--async", "--batch", "25%", "--out", "json", "--no-color"})
+	if arg2 != "webserver" || opts2["queue"] != "true" || opts2["test"] != "true" || opts2["async"] != "true" || opts2["batch"] != "25%" || !noColor2 || outFmt2 != "json" {
+		t.Fatalf("unexpected parse2: arg=%q opts=%v noColor=%v out=%q", arg2, opts2, noColor2, outFmt2)
 	}
 
-	arg3, opts3, _ := parseCommandArgs([]string{"-b", "2", "highstate"})
-	if arg3 != "highstate" || opts3["batch"] != "2" {
-		t.Fatalf("unexpected parse3: arg=%q opts=%v", arg3, opts3)
+	arg3, opts3, _, outFmt3 := parseCommandArgs([]string{"-b", "2", "-o", "JSON", "highstate"})
+	if arg3 != "highstate" || opts3["batch"] != "2" || outFmt3 != "json" {
+		t.Fatalf("unexpected parse3: arg=%q opts=%v out=%q", arg3, opts3, outFmt3)
 	}
 
-	argLit, optsLit, noColorLit := parseCommandArgs([]string{"--", "mycmd", "--queue", "--test", "--batch", "2", "--no-color"})
-	if argLit != "mycmd --queue --test --batch 2 --no-color" || len(optsLit) != 0 || noColorLit {
-		t.Fatalf("literal args after -- should not be parsed as flags: arg=%q opts=%v noColor=%v", argLit, optsLit, noColorLit)
+	argLit, optsLit, noColorLit, outFmtLit := parseCommandArgs([]string{"--", "mycmd", "--queue", "--test", "--async", "--batch", "2", "--out", "json", "--no-color"})
+	if argLit != "mycmd --queue --test --async --batch 2 --out json --no-color" || len(optsLit) != 0 || noColorLit || outFmtLit != "text" {
+		t.Fatalf("literal args after -- should not be parsed as flags: arg=%q opts=%v noColor=%v out=%q", argLit, optsLit, noColorLit, outFmtLit)
 	}
 }

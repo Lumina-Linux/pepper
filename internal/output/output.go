@@ -21,6 +21,7 @@
 package output
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -30,6 +31,13 @@ import (
 
 	"pepper/internal/protocol"
 )
+
+// RenderJSON encodes v as pretty-printed JSON to w (used for --out json).
+func RenderJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
 
 const (
 	ansiReset    = "\033[0m"
@@ -70,6 +78,7 @@ func NewRenderer(color bool) *Renderer {
 	return &Renderer{Color: color}
 }
 
+// paint wraps text in an ANSI escape code when color output is enabled.
 func (r *Renderer) paint(code, text string) string {
 	if !r.Color || text == "" {
 		return text
@@ -112,6 +121,8 @@ func BuildStateResult(step protocol.StateStep, resp protocol.CommandResponse, te
 	return res
 }
 
+// summarizeSuccessOutput condenses raw module output into a concise single-line
+// summary suitable for state run reports.
 func summarizeSuccessOutput(fn, raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -137,6 +148,7 @@ func summarizeSuccessOutput(fn, raw string) string {
 	return first
 }
 
+// nonEmptyLines splits s into trimmed non-empty lines across LF and CRLF endings.
 func nonEmptyLines(s string) []string {
 	var out []string
 	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
@@ -147,6 +159,8 @@ func nonEmptyLines(s string) []string {
 	return out
 }
 
+// trimTailLines returns at most the last maxLines non-empty lines of raw,
+// prepending an omission notice when earlier lines were dropped.
 func trimTailLines(raw string, maxLines int) string {
 	lines := nonEmptyLines(raw)
 	if len(lines) == 0 {
@@ -160,6 +174,7 @@ func trimTailLines(raw string, maxLines int) string {
 	return strings.Join(kept, "\n")
 }
 
+// formatDuration formats milliseconds as compact "Xms" or "X.XXs" text.
 func formatDuration(ms int64) string {
 	if ms >= 1000 {
 		return fmt.Sprintf("%.2fs", float64(ms)/1000.0)
@@ -357,6 +372,7 @@ func (r *Renderer) RenderStateRun(w io.Writer, minionID string, states []protoco
 	return failed > 0 || topErr != ""
 }
 
+// colorizeDiffLine applies standard unified-diff ANSI colors to a single line.
 func (r *Renderer) colorizeDiffLine(line string) string {
 	switch {
 	case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
@@ -372,6 +388,7 @@ func (r *Renderer) colorizeDiffLine(line string) string {
 	}
 }
 
+// sortedMapKeys returns the keys of m in deterministic ascending order.
 func sortedMapKeys(m map[string]string) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

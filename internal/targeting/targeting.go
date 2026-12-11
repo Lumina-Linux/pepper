@@ -65,6 +65,8 @@ func Match(expr string, m MinionView) (bool, error) {
 	return res, nil
 }
 
+// tokenize splits a compound target expression into words, quoted literals,
+// and parenthesis tokens.
 func tokenize(expr string) ([]string, error) {
 	var tokens []string
 	var cur strings.Builder
@@ -113,6 +115,7 @@ type parser struct {
 	minion MinionView
 }
 
+// peek returns the current token without advancing the parser cursor.
 func (p *parser) peek() string {
 	if p.pos >= len(p.tokens) {
 		return ""
@@ -120,6 +123,7 @@ func (p *parser) peek() string {
 	return p.tokens[p.pos]
 }
 
+// parseOr parses lowest-precedence boolean OR expressions.
 func (p *parser) parseOr() (bool, error) {
 	left, err := p.parseAnd()
 	if err != nil {
@@ -136,6 +140,7 @@ func (p *parser) parseOr() (bool, error) {
 	return left, nil
 }
 
+// parseAnd parses boolean AND expressions.
 func (p *parser) parseAnd() (bool, error) {
 	left, err := p.parseUnary()
 	if err != nil {
@@ -152,6 +157,7 @@ func (p *parser) parseAnd() (bool, error) {
 	return left, nil
 }
 
+// parseUnary parses prefix boolean NOT expressions.
 func (p *parser) parseUnary() (bool, error) {
 	if strings.EqualFold(p.peek(), "not") {
 		p.pos++
@@ -164,6 +170,7 @@ func (p *parser) parseUnary() (bool, error) {
 	return p.parsePrimary()
 }
 
+// parsePrimary parses parenthesized sub-expressions and leaf target terms.
 func (p *parser) parsePrimary() (bool, error) {
 	tok := p.peek()
 	if tok == "" {
@@ -188,6 +195,7 @@ func (p *parser) parsePrimary() (bool, error) {
 	return evalTerm(tok, p.minion), nil
 }
 
+// evalTerm matches a single target token (*, @group, G@grain, exact ID, or glob) against m.
 func evalTerm(term string, m MinionView) bool {
 	if term == "*" {
 		return true

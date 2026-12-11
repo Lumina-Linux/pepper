@@ -12,13 +12,13 @@ Pepper maintains a clean, symmetric 4-binary design with a single external depen
   * `pepper-master`: Persistent orchestrator daemon (mTLS 1.3 listener, CSR enrollment API, state/pillar renderer, hot-reloaded Master nodegroups, structured logging, and local Unix control socket at `/run/pepper/pepper.sock`).
   * `pepper`: Master CLI utility to target minions, apply states (`--test` dry-run supported), and manage keys/fingerprints.
 * **Client side**
-  * `pepper-minion`: Lightweight agent daemon that maintains an mTLS 1.3 tunnel to the Master with TCP keepalive and structured logging.
+  * `pepper-minion`: Lightweight agent daemon that maintains a persistent, full-duplex multiplexed mTLS 1.3 tunnel (`request_id`) to the Master with TCP keepalive and structured logging.
   * `pepper-call`: On-demand local execution utility (fetches rendered state plans over mTLS and applies them locally, including `--test` dry-run mode).
 
 ## Security Model
 
 * **mTLS 1.3 Everywhere:** All Master-Minion traffic is mutually authenticated using an auto-generated Root CA. Minion identity is always derived from the signed certificate `CN`, never from self-reported text.
-* **Exact Certificate Verification & Live Revocation:** Every mTLS connection checks an exact byte-for-byte match against `accepted/<minion_id>.crt`, and `pepper key reject <minion_id>` immediately terminates active sessions.
+* **Exact Certificate Verification, Live Revocation & Auto-Renewal:** Every mTLS connection checks an exact byte-for-byte match against `accepted/<minion_id>.crt`, and `pepper key reject <minion_id>` immediately terminates active sessions. Client and server certificates automatically renew over mTLS 1.3 (`RENEW_CERT`) within 30 days of expiration with zero manual intervention.
 * **Private Keys Never Leave the Node:** Minions generate their own 2048-bit RSA private key locally (`client.key`) and submit a **Certificate Signing Request (CSR)** to the Master.
 * **Master-Authoritative Nodegroups:** Group membership (for `@group` targeting, `top.pps`, and group Pillars) is defined on the Master in `groups.yaml` (or `nodegroups:` in `pepper-master.yaml`), hot-reloaded on every request. Compromised minions cannot self-assign into other groups.
 * **Hybrid Enrollment & `master_finger` Pinning:**
@@ -96,10 +96,12 @@ pepper key accept web-01
 ## Common Commands
 
 ```bash
-# Fleet status & key management
+# Fleet status, job history & key management
 pepper manage status
 pepper manage up
 pepper manage down
+pepper jobs list
+pepper jobs lookup <jid>
 pepper key list
 pepper key finger
 pepper key accept web-01
@@ -119,19 +121,20 @@ pepper '@webservers' cmd.run "uptime"
 pepper 'G@os:debian' cmd.run "uname -r"
 pepper '@critical and G@os:debian and not infra' test.ping
 
-# State management, show_pps inspection, rolling --batch, --test & queue=True
+# State management, show_pps, rolling --batch, --async, --out json, --test & queue=True
 pepper 'web-01' state.show_pps webserver
 pepper 'web-01' state.apply webserver --test
 pepper 'web-01' state.apply webserver
 pepper 'web-01' state.apply webserver queue=True
 pepper '@webservers' state.apply highstate --batch 2
-pepper '*' state.apply highstate --batch 25% --test
+pepper '*' state.apply highstate --async
+pepper '*' test.ping --out json
 
 # Local on-demand execution (on the Minion)
 pepper-call state.show_pps highstate
 pepper-call state.apply highstate --test
 pepper-call state.apply highstate queue=True
-pepper-call state.apply highstate
+pepper-call state.apply highstate --out json
 ```
 
 ## State Modules & Example Manifest (`.pps`)
@@ -146,7 +149,8 @@ pepper-call state.apply highstate
 * `user.present` / `user.absent` & `ssh_auth.present` / `ssh_auth.absent` — system user management and idempotent `authorized_keys` handling
 * `cron.present` / `cron.absent` — marker-tracked per-user crontab entries (`minute`, `hour`, `daymonth`, `month`, `dayweek`, or `schedule`)
 * `cmd.run` — command execution with idempotency guards (`creates`, `unless`, `onlyif`), `cwd`, and `--test` support
-* **State composition (`include:`):** `.pps` manifests support top-level `include:` lists with automatic deduplication and cycle detection.
+* **State composition & dependencies:** `.pps` manifests support top-level `include:` (with deduplication and cycle detection), `require:` (skips dependents if a prerequisite fails), `onchanges:` (runs steps like `cmd.run` only when referenced states/files changed), and `watch:` (reloads `service.running`).
+* **Async jobs & JSON output:** pass `--async` to run commands in the background and query results later with `pepper jobs list` / `pepper jobs lookup <jid>`, or pass `--out json` (`-o json`) for machine-readable output. Application-level mTLS heartbeats (`heartbeat_seconds: 30`) evict stale NAT/firewall connections promptly for accurate `manage.status`.
 
 > **State Concurrency & Queueing (`queue=True` / `--queue`):** By default, concurrent `state.apply` / `state.highstate` runs targeting the same Minion (from Master pushes or local `pepper-call` runs) fail fast to prevent conflicting package/file changes. Pass `queue=True` (or `--queue`) to wait in queue and execute automatically once the active state run finishes.
 >

@@ -28,6 +28,8 @@ import (
 	"pepper/internal/protocol"
 )
 
+// buildShellCommand prepares a platform-appropriate shell invocation (sh or powershell)
+// with an optional working directory.
 func buildShellCommand(cmdStr, cwd string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
@@ -41,6 +43,8 @@ func buildShellCommand(cmdStr, cwd string) *exec.Cmd {
 	return cmd
 }
 
+// execCmdRun runs a shell command after evaluating creates, unless, and onlyif
+// idempotency guards (supporting --test dry-run mode).
 func execCmdRun(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	cmdStr := req.Arg
 	if cmdStr == "" {

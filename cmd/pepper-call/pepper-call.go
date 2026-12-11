@@ -44,15 +44,16 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.3.2"
+var Version = "1.4.0"
 
 // printHelp prints usage instructions, supported flags, and example invocations.
 func printHelp() {
 	fmt.Printf("Pepper Call v%s - Local/On-Demand Minion Execution Utility\n\n", Version)
-	fmt.Println("Usage: pepper-call <function> [argument] [--test] [--queue] [--no-color]")
+	fmt.Println("Usage: pepper-call <function> [argument] [--test] [--queue] [--out json] [--no-color]")
 	fmt.Println("\nOptions:")
 	fmt.Println("  --test, test=True           Dry-run mode (report changes without modifying system)")
 	fmt.Println("  --queue, queue=True         Wait in queue if another state run is already active")
+	fmt.Println("  -o, --out <text|json>       Output format (default: text)")
 	fmt.Println("  --no-color                  Disable ANSI colors in output")
 	fmt.Println("  -v, --version               Show version and exit")
 	fmt.Println("  -h, --help                  Show this help message")
@@ -93,8 +94,10 @@ func main() {
 	var argParts []string
 	reqArgs := make(map[string]string)
 	noColor := false
+	outFormat := "text"
 	literalMode := false
-	for _, a := range os.Args[2:] {
+	for i := 2; i < len(os.Args); i++ {
+		a := os.Args[i]
 		if !literalMode && a == "--" {
 			literalMode = true
 			continue
@@ -113,11 +116,41 @@ func main() {
 				noColor = true
 				continue
 			}
+			if lower == "-o" || lower == "--out" {
+				if i+1 < len(os.Args) {
+					i++
+					outFormat = strings.ToLower(strings.TrimSpace(os.Args[i]))
+				}
+				continue
+			}
+			if strings.HasPrefix(lower, "--out=") {
+				outFormat = strings.ToLower(strings.TrimSpace(a[len("--out="):]))
+				continue
+			}
 		}
 		argParts = append(argParts, a)
 	}
 	arg := strings.Join(argParts, " ")
 	renderer := output.NewRenderer(output.ShouldUseColor(noColor))
+
+	renderSingle := func(resp protocol.CommandResponse) {
+		if outFormat == "json" {
+			_ = output.RenderJSON(os.Stdout, resp)
+			if resp.Error != "" {
+				os.Exit(1)
+			}
+			return
+		}
+		if len(resp.States) > 0 {
+			if renderer.RenderStateRun(os.Stdout, resp.MinionID, resp.States, resp.Error) {
+				os.Exit(1)
+			}
+			return
+		}
+		if renderer.RenderStandardResponse(os.Stdout, resp) {
+			os.Exit(1)
+		}
+	}
 
 	if function == "state.show_pps" {
 		stateArg := arg
@@ -199,10 +232,46 @@ func main() {
 		}
 
 		combinedChanges := make(map[string]string)
+		failedRefs := make(map[string]bool)
 		var stateResults []protocol.StateResult
 		var stepErr string
 
 		for _, step := range steps {
+			if failedReq := protocol.FailedRequirement(step, failedRefs); failedReq != "" {
+				skipMsg := fmt.Sprintf("Prerequisite '%s' failed — skipped", failedReq)
+				stateResults = append(stateResults, protocol.StateResult{
+					ID:       step.ID,
+					Function: step.Function,
+					Name:     protocol.StepTargetName(step),
+					Result:   false,
+					Test:     testMode,
+					Comment:  skipMsg,
+				})
+				if step.ID != "" {
+					failedRefs[step.ID] = true
+				}
+				if tgt := protocol.StepTargetName(step); tgt != "" {
+					failedRefs[tgt] = true
+				}
+				if stepErr == "" {
+					stepErr = skipMsg
+				}
+				continue
+			}
+
+			if !protocol.ShouldRunOnChanges(step, combinedChanges) {
+				stateResults = append(stateResults, protocol.StateResult{
+					ID:       step.ID,
+					Function: step.Function,
+					Name:     protocol.StepTargetName(step),
+					Result:   true,
+					Changed:  false,
+					Test:     testMode,
+					Comment:  "No watched prerequisites changed. Skipping.",
+				})
+				continue
+			}
+
 			if step.Args == nil {
 				step.Args = make(map[string]string)
 			}
@@ -223,18 +292,35 @@ func main() {
 			elapsed := time.Since(stepStart)
 
 			stateResults = append(stateResults, output.BuildStateResult(step, resp, testMode, elapsed))
-			for k, v := range resp.Changes {
-				combinedChanges[k] = v
+			if len(resp.Changes) > 0 {
+				for k, v := range resp.Changes {
+					if k != "diff" {
+						combinedChanges[k] = v
+					}
+				}
+				if step.ID != "" {
+					combinedChanges[step.ID] = "changed"
+				}
 			}
 			if resp.Error != "" {
-				stepErr = resp.Error
-				break
+				if stepErr == "" {
+					stepErr = resp.Error
+				}
+				if step.ID != "" {
+					failedRefs[step.ID] = true
+				}
+				if tgt := protocol.StepTargetName(step); tgt != "" {
+					failedRefs[tgt] = true
+				}
 			}
 		}
 
-		if renderer.RenderStateRun(os.Stdout, cfg.MinionID, stateResults, stepErr) {
-			os.Exit(1)
-		}
+		renderSingle(protocol.CommandResponse{
+			MinionID: cfg.MinionID,
+			Changes:  combinedChanges,
+			States:   stateResults,
+			Error:    stepErr,
+		})
 		return
 	}
 
@@ -245,9 +331,7 @@ func main() {
 		Args:     reqArgs,
 	})
 
-	if renderer.RenderStandardResponse(os.Stdout, resp) {
-		os.Exit(1)
-	}
+	renderSingle(resp)
 }
 
 // fetchPlanFromMaster connects to pepper-master over mTLS 1.3, sends a FETCH_PLAN

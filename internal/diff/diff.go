@@ -64,6 +64,8 @@ func Unified(oldLabel, newLabel, oldText, newText string) string {
 	return formatUnifiedHunks(oldLabel, newLabel, ops, defaultContextLines)
 }
 
+// splitLines normalizes line endings and splits s into individual lines,
+// dropping the trailing empty element produced by a final newline.
 func splitLines(s string) []string {
 	if s == "" {
 		return nil
@@ -77,6 +79,8 @@ func splitLines(s string) []string {
 	return lines
 }
 
+// computeLCSDiff computes a line-level edit script between a and b using
+// prefix/suffix trimming and longest common subsequence dynamic programming.
 func computeLCSDiff(a, b []string) []editOp {
 	// Trim common prefix and suffix to keep the DP table tiny in common edits.
 	prefix := 0
@@ -147,6 +151,8 @@ type hunk struct {
 	endIdx   int
 }
 
+// formatUnifiedHunks groups edits into unified diff hunks with ctx surrounding
+// context lines and caps output length to keep terminal summaries readable.
 func formatUnifiedHunks(oldLabel, newLabel string, ops []editOp, ctx int) string {
 	var hunks []hunk
 	for i, op := range ops {

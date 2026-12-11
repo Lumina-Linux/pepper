@@ -28,6 +28,8 @@ import (
 
 const cronMarkerPrefix = "# PEPPER_ID: "
 
+// buildCronSchedule constructs a 5-field cron schedule string from explicit
+// `schedule` or individual minute/hour/daymonth/month/dayweek arguments.
 func buildCronSchedule(args map[string]string) string {
 	if sched := strings.TrimSpace(args["schedule"]); sched != "" {
 		return sched
@@ -47,6 +49,8 @@ func buildCronSchedule(args map[string]string) string {
 	)
 }
 
+// upsertCronEntry inserts or updates a Pepper-managed cron entry identified by
+// a `# PEPPER_ID:` marker comment, returning the updated crontab and whether it changed.
 func upsertCronEntry(existing, identifier, schedule, command string) (string, bool) {
 	marker := cronMarkerPrefix + identifier
 	desiredLine := fmt.Sprintf("%s %s", schedule, command)
@@ -88,6 +92,8 @@ func upsertCronEntry(existing, identifier, schedule, command string) (string, bo
 	return strings.Join(out, "\n") + "\n", changed
 }
 
+// removeCronEntry removes a cron entry matching identifier (preferred) or command
+// from a crontab, returning the updated text and whether any entry was removed.
 func removeCronEntry(existing, identifier, command string) (string, bool) {
 	marker := cronMarkerPrefix + identifier
 	rawLines := strings.Split(strings.ReplaceAll(existing, "\r\n", "\n"), "\n")
@@ -120,6 +126,7 @@ func removeCronEntry(existing, identifier, command string) (string, bool) {
 	return strings.Join(out, "\n") + "\n", removed
 }
 
+// readUserCrontab retrieves the current crontab text for cronUser (or the current user).
 func readUserCrontab(cronUser string) (string, error) {
 	args := []string{"-l"}
 	if cronUser != "" {
@@ -139,6 +146,7 @@ func readUserCrontab(cronUser string) (string, error) {
 	return string(out), nil
 }
 
+// writeUserCrontab installs content as the crontab for cronUser (or the current user).
 func writeUserCrontab(cronUser, content string) error {
 	args := []string{"-"}
 	if cronUser != "" {
@@ -152,6 +160,7 @@ func writeUserCrontab(cronUser, content string) error {
 	return nil
 }
 
+// execCronPresent ensures a managed crontab entry exists with the desired schedule.
 func execCronPresent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	command := strings.TrimSpace(req.Args["name"])
 	if command == "" {
@@ -201,6 +210,7 @@ func execCronPresent(minionID string, req protocol.CommandRequest, testMode bool
 	}
 }
 
+// execCronAbsent ensures a managed crontab entry is removed if present.
 func execCronAbsent(minionID string, req protocol.CommandRequest, testMode bool) protocol.CommandResponse {
 	command := strings.TrimSpace(req.Args["name"])
 	if command == "" {
