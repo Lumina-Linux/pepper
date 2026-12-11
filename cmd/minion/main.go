@@ -48,6 +48,7 @@ import (
 	"pepper/internal/logging"
 	"pepper/internal/modules"
 	"pepper/internal/protocol"
+	"pepper/internal/statelock"
 )
 
 var Version = "1.2.0"
@@ -329,6 +330,7 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 	}
 
 	reader := bufio.NewReader(conn)
+	lockPath := statelock.ResolvePath(cfg.StateLockPath)
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -341,8 +343,22 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 			continue
 		}
 
-		slog.Info("executing module function", "function", req.Function, "test", req.Args["test"] == "true")
-		resp := modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, hostGrains, req)
+		slog.Info("executing module function", "function", req.Function, "test", req.Args["test"] == "true", "queue", req.Args["queue"] == "true")
+
+		var resp protocol.CommandResponse
+		if req.Args["state_run"] == "true" {
+			queueMode := strings.EqualFold(req.Args["queue"], "true")
+			lock, lockErr := statelock.Acquire(lockPath, queueMode)
+			if lockErr != nil {
+				resp = protocol.CommandResponse{MinionID: cfg.MinionID, Error: lockErr.Error()}
+			} else {
+				resp = modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, hostGrains, req)
+				lock.Release()
+			}
+		} else {
+			resp = modules.ExecuteWithGrains(cfg.MinionID, "pepper-minion", Version, hostGrains, req)
+		}
+
 		if resp.Error != "" {
 			slog.Warn("module function failed", "function", req.Function, "err", resp.Error)
 		} else {

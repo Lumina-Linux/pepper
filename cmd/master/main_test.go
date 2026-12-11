@@ -591,3 +591,149 @@ func TestEndToEndMTLSRevocationReconnectAndConcurrency(t *testing.T) {
 		t.Fatalf("concurrent command error: %v", err)
 	}
 }
+
+func TestStateApplyConflictAndQueue(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	_ = os.WriteFile(filepath.Join(stateDir, "first.pps"), []byte(`
+step1:
+  cmd.run:
+    - name: first-step-1
+step2:
+  cmd.run:
+    - name: first-step-2
+`), 0644)
+
+	_ = os.WriteFile(filepath.Join(stateDir, "second.pps"), []byte(`
+step1:
+  cmd.run:
+    - name: second-step-1
+`), 0644)
+
+	cfg := MasterConfig{StateTree: stateDir, PillarRoots: pillarDir}
+
+	serverSide, minionSide := net.Pipe()
+	defer serverSide.Close()
+	defer minionSide.Close()
+
+	session := &MinionSession{
+		ID:       "queue-node",
+		Conn:     serverSide,
+		RespChan: make(chan protocol.CommandResponse, 1),
+	}
+
+	minionsMutex.Lock()
+	connectedMinions["queue-node"] = session
+	minionsMutex.Unlock()
+	defer func() {
+		minionsMutex.Lock()
+		delete(connectedMinions, "queue-node")
+		minionsMutex.Unlock()
+	}()
+
+	// Mock minion that blocks on first-step-1 until released, recording exact execution order.
+	firstStepStarted := make(chan struct{})
+	releaseFirstStep := make(chan struct{})
+	var execOrder []string
+	var orderMu sync.Mutex
+
+	go func() {
+		r := bufio.NewReader(minionSide)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var req protocol.CommandRequest
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				continue
+			}
+			name := req.Args["name"]
+			orderMu.Lock()
+			execOrder = append(execOrder, name)
+			orderMu.Unlock()
+
+			if name == "first-step-1" {
+				close(firstStepStarted)
+				<-releaseFirstStep
+			}
+
+			resp := protocol.CommandResponse{
+				MinionID: "queue-node",
+				Output:   "ran:" + name,
+			}
+			session.RespChan <- resp
+		}
+	}()
+
+	runCLI := func(req protocol.CommandRequest) []protocol.CommandResponse {
+		c1, c2 := net.Pipe()
+		go handleCLICommand(c2, cfg)
+		_ = json.NewEncoder(c1).Encode(req)
+		var res []protocol.CommandResponse
+		_ = json.NewDecoder(c1).Decode(&res)
+		_ = c1.Close()
+		return res
+	}
+
+	// 1. Start first state.apply in background
+	firstDone := make(chan []protocol.CommandResponse, 1)
+	go func() {
+		firstDone <- runCLI(protocol.CommandRequest{
+			Target:   "queue-node",
+			Function: "state.apply",
+			Arg:      "first",
+		})
+	}()
+
+	<-firstStepStarted
+
+	// 2. Non-queued second state.apply MUST fail immediately
+	conflictRes := runCLI(protocol.CommandRequest{
+		Target:   "queue-node",
+		Function: "state.apply",
+		Arg:      "second",
+	})
+	if len(conflictRes) != 1 || !strings.Contains(conflictRes[0].Error, "already in progress") {
+		t.Fatalf("expected conflict error for non-queued state.apply, got: %+v", conflictRes)
+	}
+
+	// 3. Queued state.apply MUST wait until first finishes, then execute cleanly
+	queuedDone := make(chan []protocol.CommandResponse, 1)
+	go func() {
+		queuedDone <- runCLI(protocol.CommandRequest{
+			Target:   "queue-node",
+			Function: "state.apply",
+			Arg:      "second",
+			Args:     map[string]string{"queue": "true"},
+		})
+	}()
+
+	// Give queued goroutine a moment to enter wait state
+	time.Sleep(50 * time.Millisecond)
+	close(releaseFirstStep)
+
+	res1 := <-firstDone
+	resQueued := <-queuedDone
+
+	if len(res1) != 1 || res1[0].Error != "" {
+		t.Fatalf("first state.apply failed: %+v", res1)
+	}
+	if len(res1[0].States) != 2 || res1[0].States[0].ID != "step1" || res1[0].States[1].ID != "step2" {
+		t.Fatalf("expected structured StateResults with IDs step1, step2; got: %+v", res1[0].States)
+	}
+	if len(resQueued) != 1 || resQueued[0].Error != "" {
+		t.Fatalf("queued state.apply failed: %+v", resQueued)
+	}
+
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	wantOrder := []string{"first-step-1", "first-step-2", "second-step-1"}
+	if !reflect.DeepEqual(execOrder, wantOrder) {
+		t.Fatalf("steps interleaved or out of order: got %v, want %v", execOrder, wantOrder)
+	}
+}

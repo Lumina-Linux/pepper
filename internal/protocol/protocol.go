@@ -38,15 +38,31 @@ type CommandResponse struct {
 	MinionID string            `json:"minion_id"`
 	Output   string            `json:"output,omitempty"`
 	Changes  map[string]string `json:"changes,omitempty"`
+	States   []StateResult     `json:"states,omitempty"`
 	Error    string            `json:"error,omitempty"`
 }
 
 // StateStep represents a single rendered module invocation in a state plan.
 type StateStep struct {
+	ID       string            `json:"id,omitempty"`
 	Function string            `json:"function"`
 	Arg      string            `json:"arg,omitempty"`
 	Args     map[string]string `json:"args,omitempty"`
 	Watch    []string          `json:"watch,omitempty"`
+}
+
+// StateResult holds a concise, structured summary for a single executed state step.
+type StateResult struct {
+	ID         string            `json:"id,omitempty"`
+	Function   string            `json:"function"`
+	Name       string            `json:"name,omitempty"`
+	Result     bool              `json:"result"`
+	Changed    bool              `json:"changed,omitempty"`
+	Test       bool              `json:"test,omitempty"`
+	Comment    string            `json:"comment,omitempty"`
+	Changes    map[string]string `json:"changes,omitempty"`
+	Detail     string            `json:"detail,omitempty"`
+	DurationMs int64             `json:"duration_ms,omitempty"`
 }
 
 // MatchesWatch reports whether any target listed in step.Watch (or legacy step.Args["watch"])

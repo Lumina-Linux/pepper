@@ -59,6 +59,7 @@ import (
 
 	"pepper/internal/grains"
 	"pepper/internal/logging"
+	"pepper/internal/output"
 	"pepper/internal/protocol"
 )
 
@@ -97,6 +98,7 @@ type MinionSession struct {
 	Grains   map[string]any
 	RespChan chan protocol.CommandResponse
 	ExecMu   sync.Mutex
+	StateMu  sync.Mutex
 }
 
 // enrollRateLimiter implements a simple per-IP sliding-window rate limiter for /enroll.
@@ -935,6 +937,7 @@ func parsePPSManifest(content string) ([]protocol.StateStep, error) {
 	topMap := root.Content[0]
 
 	for i := 0; i < len(topMap.Content)-1; i += 2 {
+		stateID := strings.TrimSpace(topMap.Content[i].Value)
 		stateBlock := topMap.Content[i+1]
 		if stateBlock.Kind != yaml.MappingNode {
 			continue
@@ -993,6 +996,7 @@ func parsePPSManifest(content string) ([]protocol.StateStep, error) {
 			}
 
 			steps = append(steps, protocol.StateStep{
+				ID:       stateID,
 				Function: funcName,
 				Args:     args,
 				Watch:    watchTargets,
@@ -1100,6 +1104,7 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 			}
 
 			steps = append(steps, protocol.StateStep{
+				ID:       step.ID,
 				Function: step.Function,
 				Arg:      step.Arg,
 				Args:     stepArgs,
@@ -1209,7 +1214,11 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		return
 	}
 
-	slog.Info("dispatching command", "target", req.Target, "function", req.Function, "arg", req.Arg, "test", req.Args["test"] == "true", "matched_minions", len(targets))
+	isStateRun := req.Function == "state.apply" || req.Function == "state.highstate"
+	queueMode := strings.EqualFold(req.Args["queue"], "true")
+	testMode := strings.EqualFold(req.Args["test"], "true")
+
+	slog.Info("dispatching command", "target", req.Target, "function", req.Function, "arg", req.Arg, "test", testMode, "queue", queueMode, "matched_minions", len(targets))
 
 	var wg sync.WaitGroup
 	var resultsMu sync.Mutex
@@ -1219,12 +1228,30 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		go func(m *MinionSession, groups []string) {
 			defer wg.Done()
 
+			if isStateRun {
+				if !m.StateMu.TryLock() {
+					if !queueMode {
+						resultsMu.Lock()
+						results = append(results, protocol.CommandResponse{
+							MinionID: m.ID,
+							Error:    "Another state run is already in progress on this minion (pass queue=true or --queue to wait)",
+						})
+						resultsMu.Unlock()
+						return
+					}
+					slog.Info("state run queued waiting for active state on minion", "minion_id", m.ID, "state", req.Arg)
+					m.StateMu.Lock()
+				}
+				defer m.StateMu.Unlock()
+			}
+
 			var combinedOutputs []string
 			combinedChanges := make(map[string]string)
+			var stateResults []protocol.StateResult
 			var stepError string
 
 			var steps []protocol.StateStep
-			if req.Function == "state.apply" || req.Function == "state.highstate" {
+			if isStateRun {
 				stateArg := req.Arg
 				if req.Function == "state.highstate" {
 					stateArg = "highstate"
@@ -1257,8 +1284,14 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 						stepArgs[k] = v
 					}
 
-					if req.Args["test"] == "true" {
+					if testMode {
 						stepArgs["test"] = "true"
+					}
+					if isStateRun {
+						stepArgs["state_run"] = "true"
+						if queueMode {
+							stepArgs["queue"] = "true"
+						}
 					}
 
 					if step.Function == "service.running" && protocol.MatchesWatch(step, combinedChanges) {
@@ -1272,13 +1305,23 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 						Args:     stepArgs,
 					}
 
+					stepStart := time.Now()
 					resp, err := sendStepAndWait(m, stepReq, 120*time.Second)
+					elapsed := time.Since(stepStart)
 					if err != nil {
 						stepError = err.Error()
+						if isStateRun {
+							stateResults = append(stateResults, output.BuildStateResult(step, protocol.CommandResponse{
+								MinionID: m.ID,
+								Error:    stepError,
+							}, testMode, elapsed))
+						}
 						break
 					}
 
-					if resp.Output != "" {
+					if isStateRun {
+						stateResults = append(stateResults, output.BuildStateResult(step, resp, testMode, elapsed))
+					} else if resp.Output != "" {
 						combinedOutputs = append(combinedOutputs, resp.Output)
 					}
 					for k, v := range resp.Changes {
@@ -1295,6 +1338,7 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 				MinionID: m.ID,
 				Output:   strings.Join(combinedOutputs, "\n"),
 				Changes:  combinedChanges,
+				States:   stateResults,
 				Error:    stepError,
 			}
 

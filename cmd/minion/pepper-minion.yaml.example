@@ -44,6 +44,11 @@ minion_id: "web-01"
 # Default: "/opt/pepper/certs"
 cert_dir: "/opt/pepper/certs"
 
+# Optional path to the local flock file used to coordinate concurrent state runs
+# between `pepper-minion` and `pepper-call` (used by `queue=True` / `--queue`).
+# Default: "/run/pepper/state.lock" (falls back to OS temp dir if not writable)
+# state_lock_path: "/run/pepper/state.lock"
+
 # Optional log file path (appended alongside stdout).
 # Leave empty ("") for stdout-only logging (e.g. systemd/journalctl).
 log_file: "/var/log/pepper/minion.log"

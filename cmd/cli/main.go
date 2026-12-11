@@ -29,6 +29,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"pepper/internal/output"
 	"pepper/internal/protocol"
 )
 
@@ -40,7 +41,7 @@ const defaultSocketPath = "/run/pepper/pepper.sock"
 func printHelp() {
 	fmt.Printf("Pepper CLI v%s - Master Control Utility\n\n", Version)
 	fmt.Println("Usage:")
-	fmt.Println("  pepper <target> <function> [argument] [--test]")
+	fmt.Println("  pepper <target> <function> [argument] [--test] [--queue] [--no-color]")
 	fmt.Println("  pepper key <list|accept|reject|finger> [minion_id]")
 	fmt.Println("\nTargets:")
 	fmt.Println("  '*'             All connected minions")
@@ -48,9 +49,11 @@ func printHelp() {
 	fmt.Println("  '@<group>'      All minions in a Master-defined group")
 	fmt.Println("  'G@<key:value>' All minions matching a host grain")
 	fmt.Println("\nOptions:")
-	fmt.Println("  --test, test=true   Dry-run mode (report changes without modifying target)")
-	fmt.Println("  -v, --version       Show version and exit")
-	fmt.Println("  -h, --help          Show this help message")
+	fmt.Println("  --test, test=True    Dry-run mode (report changes without modifying target)")
+	fmt.Println("  --queue, queue=True  Wait in queue if another state run is already active")
+	fmt.Println("  --no-color           Disable ANSI colors in output")
+	fmt.Println("  -v, --version        Show version and exit")
+	fmt.Println("  -h, --help           Show this help message")
 	fmt.Println("\nExamples:")
 	fmt.Println("  pepper key list")
 	fmt.Println("  pepper key finger")
@@ -59,6 +62,7 @@ func printHelp() {
 	fmt.Println("  pepper '*' grains.items")
 	fmt.Println("  pepper 'G@<key:value>' cmd.run \"uptime\"")
 	fmt.Println("  pepper '*' state.apply highstate --test")
+	fmt.Println("  pepper '*' state.apply highstate queue=True")
 	fmt.Println("  pepper '*' state.highstate")
 }
 
@@ -83,6 +87,40 @@ func resolveSocketPath(configPaths ...string) string {
 	return defaultSocketPath
 }
 
+// parseCommandArgs extracts --test/test=True, --queue/queue=True, and --no-color
+// flags while respecting -- as a literal argument separator.
+func parseCommandArgs(rawArgs []string) (string, map[string]string, bool) {
+	var argParts []string
+	reqArgs := make(map[string]string)
+	noColor := false
+	literalMode := false
+
+	for _, a := range rawArgs {
+		if !literalMode && a == "--" {
+			literalMode = true
+			continue
+		}
+		if !literalMode {
+			lower := strings.ToLower(a)
+			if lower == "--test" || lower == "test=true" {
+				reqArgs["test"] = "true"
+				continue
+			}
+			if lower == "--queue" || lower == "queue=true" {
+				reqArgs["queue"] = "true"
+				continue
+			}
+			if lower == "--no-color" {
+				noColor = true
+				continue
+			}
+		}
+		argParts = append(argParts, a)
+	}
+
+	return strings.Join(argParts, " "), reqArgs, noColor
+}
+
 // main parses CLI arguments, sends the CommandRequest to pepper-master over the
 // Unix control socket, and prints the aggregated minion responses.
 func main() {
@@ -101,6 +139,7 @@ func main() {
 	}
 
 	var req protocol.CommandRequest
+	noColor := false
 	if os.Args[1] == "key" {
 		if len(os.Args) < 3 {
 			printHelp()
@@ -110,8 +149,12 @@ func main() {
 			Target:   "master",
 			Function: "key." + os.Args[2],
 		}
-		if len(os.Args) > 3 {
-			req.Arg = os.Args[3]
+		for _, a := range os.Args[3:] {
+			if strings.EqualFold(a, "--no-color") {
+				noColor = true
+			} else if req.Arg == "" {
+				req.Arg = a
+			}
 		}
 	} else {
 		if len(os.Args) < 3 {
@@ -119,26 +162,13 @@ func main() {
 			os.Exit(1)
 		}
 
-		var argParts []string
-		reqArgs := make(map[string]string)
-		literalMode := false
-
-		for _, a := range os.Args[3:] {
-			if !literalMode && a == "--" {
-				literalMode = true
-				continue
-			}
-			if !literalMode && (a == "--test" || a == "test=true") {
-				reqArgs["test"] = "true"
-			} else {
-				argParts = append(argParts, a)
-			}
-		}
+		argStr, reqArgs, nc := parseCommandArgs(os.Args[3:])
+		noColor = nc
 
 		req = protocol.CommandRequest{
 			Target:   os.Args[1],
 			Function: os.Args[2],
-			Arg:      strings.Join(argParts, " "),
+			Arg:      argStr,
 			Args:     reqArgs,
 		}
 	}
@@ -163,27 +193,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	hadError := false
-	for _, res := range results {
-		fmt.Printf("%s:\n", res.MinionID)
-		if res.Output != "" {
-			for _, line := range strings.Split(res.Output, "\n") {
-				fmt.Printf("  %s\n", line)
-			}
-		}
-		if len(res.Changes) > 0 {
-			fmt.Println("  Changes:")
-			for k, v := range res.Changes {
-				fmt.Printf("    %s: %s\n", k, v)
-			}
-		}
-		if res.Error != "" {
-			fmt.Printf("  [ERROR] %s\n", res.Error)
-			hadError = true
-		}
-	}
-
-	if hadError {
+	renderer := output.NewRenderer(output.ShouldUseColor(noColor))
+	if renderer.RenderCommandResponses(os.Stdout, results) {
 		os.Exit(1)
 	}
 }

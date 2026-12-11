@@ -47,3 +47,20 @@ func TestResolveSocketPath(t *testing.T) {
 		t.Fatalf("expected /env/pepper.sock, got %s", got)
 	}
 }
+
+func TestParseCommandArgs(t *testing.T) {
+	arg, opts, noColor := parseCommandArgs([]string{"highstate", "queue=True", "test=True"})
+	if arg != "highstate" || opts["queue"] != "true" || opts["test"] != "true" || noColor {
+		t.Fatalf("unexpected parse: arg=%q opts=%v noColor=%v", arg, opts, noColor)
+	}
+
+	arg2, opts2, noColor2 := parseCommandArgs([]string{"--queue", "webserver", "--test", "--no-color"})
+	if arg2 != "webserver" || opts2["queue"] != "true" || opts2["test"] != "true" || !noColor2 {
+		t.Fatalf("unexpected parse2: arg=%q opts=%v noColor=%v", arg2, opts2, noColor2)
+	}
+
+	argLit, optsLit, noColorLit := parseCommandArgs([]string{"--", "mycmd", "--queue", "--test", "--no-color"})
+	if argLit != "mycmd --queue --test --no-color" || len(optsLit) != 0 || noColorLit {
+		t.Fatalf("literal args after -- should not be parsed as flags: arg=%q opts=%v noColor=%v", argLit, optsLit, noColorLit)
+	}
+}

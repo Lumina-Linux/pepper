@@ -112,14 +112,16 @@ pepper '*' grains.get os
 pepper '@webservers' cmd.run "uptime"
 pepper 'G@os:debian' cmd.run "uname -r"
 
-# State management (Master-pushed) & --test dry-run mode
+# State management (Master-pushed), --test dry-run & queue=True
 pepper 'web-01' state.apply webserver --test
 pepper 'web-01' state.apply webserver
+pepper 'web-01' state.apply webserver queue=True
 pepper '*' state.apply highstate
 pepper '*' state.highstate --test
 
 # Local on-demand execution (on the Minion)
 pepper-call state.apply highstate --test
+pepper-call state.apply highstate queue=True
 pepper-call state.apply highstate
 ```
 
@@ -130,6 +132,10 @@ pepper-call state.apply highstate
 * `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, and binary file support
 * `service.running` — `systemd` active + enabled checks, with single or multi-file `watch` triggers for automatic `reload-or-restart`
 * `cmd.run` — arbitrary command execution (respects `--test`)
+
+> **State Concurrency & Queueing (`queue=True` / `--queue`):** By default, concurrent `state.apply` / `state.highstate` runs targeting the same Minion (from Master pushes or local `pepper-call` runs) fail fast to prevent conflicting package/file changes. Pass `queue=True` (or `--queue`) to wait in queue and execute automatically once the active state run finishes.
+>
+> **Compact Colorized Summaries:** Both `pepper` and `pepper-call` render concise SaltStack-style state summaries with per-step timing, `Succeeded`/`Failed` counters, and automatic ANSI colors (cyan host headers, green unchanged, cyan changed, yellow dry-run/warnings, red failures with trimmed error tails). Colors disable automatically when piped or when `NO_COLOR` / `--no-color` is set (force with `FORCE_COLOR=1`).
 
 ```yaml
 install_nginx:

@@ -40,9 +40,10 @@ type MinionConfig struct {
 	MinionID     string         `yaml:"minion_id"`
 	Groups       []string       `yaml:"groups"` // Deprecated: groups are now resolved authoritatively on the Master.
 	Grains       map[string]any `yaml:"grains"` // Optional custom host facts (grains) reported to Master for templates & G@ targeting.
-	CertDir      string         `yaml:"cert_dir"`
-	LogFile      string         `yaml:"log_file"`
-	LogLevel     string         `yaml:"log_level"`
+	CertDir       string         `yaml:"cert_dir"`
+	StateLockPath string         `yaml:"state_lock_path"`
+	LogFile       string         `yaml:"log_file"`
+	LogLevel      string         `yaml:"log_level"`
 }
 
 // LoadMinionConfig loads pepper-minion.yaml from path or /opt/pepper/pepper-minion.yaml,

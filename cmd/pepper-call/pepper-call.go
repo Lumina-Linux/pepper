@@ -26,6 +26,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -36,7 +37,9 @@ import (
 	"pepper/internal/config"
 	"pepper/internal/grains"
 	"pepper/internal/modules"
+	"pepper/internal/output"
 	"pepper/internal/protocol"
+	"pepper/internal/statelock"
 )
 
 var Version = "1.2.0"
@@ -44,9 +47,11 @@ var Version = "1.2.0"
 // printHelp prints usage instructions, supported flags, and example invocations.
 func printHelp() {
 	fmt.Printf("Pepper Call v%s - Local/On-Demand Minion Execution Utility\n\n", Version)
-	fmt.Println("Usage: pepper-call <function> [argument] [--test]")
+	fmt.Println("Usage: pepper-call <function> [argument] [--test] [--queue] [--no-color]")
 	fmt.Println("\nOptions:")
-	fmt.Println("  --test, test=true           Dry-run mode (report changes without modifying system)")
+	fmt.Println("  --test, test=True           Dry-run mode (report changes without modifying system)")
+	fmt.Println("  --queue, queue=True         Wait in queue if another state run is already active")
+	fmt.Println("  --no-color                  Disable ANSI colors in output")
 	fmt.Println("  -v, --version               Show version and exit")
 	fmt.Println("  -h, --help                  Show this help message")
 	fmt.Println("\nExamples:")
@@ -57,6 +62,7 @@ func printHelp() {
 	fmt.Println("  pepper-call cmd.run \"uname -a\"")
 	fmt.Println("  pepper-call state.apply <state>")
 	fmt.Println("  pepper-call state.apply highstate --test")
+	fmt.Println("  pepper-call state.apply highstate queue=True")
 	fmt.Println("  pepper-call state.highstate")
 }
 
@@ -83,21 +89,54 @@ func main() {
 
 	var argParts []string
 	reqArgs := make(map[string]string)
+	noColor := false
 	literalMode := false
 	for _, a := range os.Args[2:] {
 		if !literalMode && a == "--" {
 			literalMode = true
 			continue
 		}
-		if !literalMode && (a == "--test" || a == "test=true") {
-			reqArgs["test"] = "true"
-		} else {
-			argParts = append(argParts, a)
+		if !literalMode {
+			lower := strings.ToLower(a)
+			if lower == "--test" || lower == "test=true" {
+				reqArgs["test"] = "true"
+				continue
+			}
+			if lower == "--queue" || lower == "queue=true" {
+				reqArgs["queue"] = "true"
+				continue
+			}
+			if lower == "--no-color" {
+				noColor = true
+				continue
+			}
 		}
+		argParts = append(argParts, a)
 	}
 	arg := strings.Join(argParts, " ")
+	renderer := output.NewRenderer(output.ShouldUseColor(noColor))
 
 	if function == "state.apply" || function == "state.highstate" {
+		queueMode := reqArgs["queue"] == "true"
+		testMode := reqArgs["test"] == "true"
+		lockPath := statelock.ResolvePath(cfg.StateLockPath)
+
+		stateLock, err := statelock.Acquire(lockPath, false)
+		if err != nil {
+			if errors.Is(err, statelock.ErrStateLocked) && queueMode {
+				fmt.Fprintf(os.Stderr, "[*] Another state run is active on %s; waiting in queue...\n", cfg.MinionID)
+				stateLock, err = statelock.Acquire(lockPath, true)
+			}
+			if err != nil {
+				renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+					MinionID: cfg.MinionID,
+					Error:    err.Error(),
+				})
+				os.Exit(1)
+			}
+		}
+		defer stateLock.Release()
+
 		stateArg := arg
 		if function == "state.highstate" || stateArg == "" {
 			stateArg = "highstate"
@@ -105,55 +144,57 @@ func main() {
 
 		steps, err := fetchPlanFromMaster(cfg, hostGrains, stateArg)
 		if err != nil {
-			fmt.Printf("%s:\n  [ERROR] %v\n", cfg.MinionID, err)
+			renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+				MinionID: cfg.MinionID,
+				Error:    err.Error(),
+			})
 			os.Exit(1)
 		}
 
 		if len(steps) == 0 {
-			fmt.Printf("%s:\n  No states matched in top.pps. Nothing to do.\n", cfg.MinionID)
+			renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+				MinionID: cfg.MinionID,
+				Output:   "No states matched in top.pps. Nothing to do.",
+			})
 			return
 		}
 
-		fmt.Printf("%s:\n", cfg.MinionID)
 		combinedChanges := make(map[string]string)
+		var stateResults []protocol.StateResult
+		var stepErr string
 
 		for _, step := range steps {
 			if step.Args == nil {
 				step.Args = make(map[string]string)
 			}
-			if reqArgs["test"] == "true" {
+			if testMode {
 				step.Args["test"] = "true"
 			}
 			if step.Function == "service.running" && protocol.MatchesWatch(step, combinedChanges) {
 				step.Args["reload"] = "true"
 			}
 
+			stepStart := time.Now()
 			resp := modules.ExecuteWithGrains(cfg.MinionID, "pepper-call", Version, hostGrains, protocol.CommandRequest{
 				Target:   cfg.MinionID,
 				Function: step.Function,
 				Arg:      step.Arg,
 				Args:     step.Args,
 			})
+			elapsed := time.Since(stepStart)
 
-			if resp.Output != "" {
-				for _, line := range strings.Split(resp.Output, "\n") {
-					fmt.Printf("  %s\n", line)
-				}
-			}
+			stateResults = append(stateResults, output.BuildStateResult(step, resp, testMode, elapsed))
 			for k, v := range resp.Changes {
 				combinedChanges[k] = v
 			}
 			if resp.Error != "" {
-				fmt.Printf("  [ERROR] %s\n", resp.Error)
-				os.Exit(1)
+				stepErr = resp.Error
+				break
 			}
 		}
 
-		if len(combinedChanges) > 0 {
-			fmt.Println("  Changes:")
-			for k, v := range combinedChanges {
-				fmt.Printf("    %s: %s\n", k, v)
-			}
+		if renderer.RenderStateRun(os.Stdout, cfg.MinionID, stateResults, stepErr) {
+			os.Exit(1)
 		}
 		return
 	}
@@ -165,20 +206,7 @@ func main() {
 		Args:     reqArgs,
 	})
 
-	fmt.Printf("%s:\n", cfg.MinionID)
-	if resp.Output != "" {
-		for _, line := range strings.Split(resp.Output, "\n") {
-			fmt.Printf("  %s\n", line)
-		}
-	}
-	if len(resp.Changes) > 0 {
-		fmt.Println("  Changes:")
-		for k, v := range resp.Changes {
-			fmt.Printf("    %s: %s\n", k, v)
-		}
-	}
-	if resp.Error != "" {
-		fmt.Printf("  [ERROR] %s\n", resp.Error)
+	if renderer.RenderStandardResponse(os.Stdout, resp) {
 		os.Exit(1)
 	}
 }
