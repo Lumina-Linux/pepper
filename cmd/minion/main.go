@@ -51,7 +51,7 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.2.0"
+var Version = "1.3.0"
 
 // main loads minion configuration, initializes logging, and runs the reconnect loop
 // (certificate enrollment + mTLS daemon) until interrupted by SIGINT or SIGTERM.
