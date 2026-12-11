@@ -51,7 +51,7 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.3.1"
+var Version = "1.3.2"
 
 // main loads minion configuration, initializes logging, and runs the reconnect loop
 // (certificate enrollment + mTLS daemon) until interrupted by SIGINT or SIGTERM.
@@ -346,7 +346,15 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 		slog.Info("executing module function", "function", req.Function, "test", req.Args["test"] == "true", "queue", req.Args["queue"] == "true")
 
 		var resp protocol.CommandResponse
-		if req.Args["state_run"] == "true" {
+		if req.Function == "grains.refresh" || req.Function == "saltutil.refresh_grains" {
+			freshCfg := config.LoadMinionConfig(config.DefaultMinionConfigPath)
+			hostGrains = grains.Collect(cfg.MinionID, Version, freshCfg.Grains)
+			resp = protocol.CommandResponse{
+				MinionID: cfg.MinionID,
+				Output:   "Grains refreshed successfully.",
+				Grains:   hostGrains,
+			}
+		} else if req.Args["state_run"] == "true" {
 			queueMode := strings.EqualFold(req.Args["queue"], "true")
 			lock, lockErr := statelock.Acquire(lockPath, queueMode)
 			if lockErr != nil {

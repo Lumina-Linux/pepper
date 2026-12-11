@@ -39,6 +39,7 @@ type CommandResponse struct {
 	Output   string            `json:"output,omitempty"`
 	Changes  map[string]string `json:"changes,omitempty"`
 	States   []StateResult     `json:"states,omitempty"`
+	Grains   map[string]any    `json:"grains,omitempty"`
 	Error    string            `json:"error,omitempty"`
 }
 

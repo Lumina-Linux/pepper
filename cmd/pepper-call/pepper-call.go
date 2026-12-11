@@ -34,6 +34,8 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"pepper/internal/config"
 	"pepper/internal/grains"
 	"pepper/internal/modules"
@@ -42,7 +44,7 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.3.1"
+var Version = "1.3.2"
 
 // printHelp prints usage instructions, supported flags, and example invocations.
 func printHelp() {
@@ -61,6 +63,7 @@ func printHelp() {
 	fmt.Println("  pepper-call grains.get os")
 	fmt.Println("  pepper-call cmd.run \"uname -a\"")
 	fmt.Println("  pepper-call state.apply <state>")
+	fmt.Println("  pepper-call state.show_pps <state>")
 	fmt.Println("  pepper-call state.apply highstate --test")
 	fmt.Println("  pepper-call state.apply highstate queue=True")
 	fmt.Println("  pepper-call state.highstate")
@@ -115,6 +118,42 @@ func main() {
 	}
 	arg := strings.Join(argParts, " ")
 	renderer := output.NewRenderer(output.ShouldUseColor(noColor))
+
+	if function == "state.show_pps" {
+		stateArg := arg
+		if stateArg == "" {
+			stateArg = "highstate"
+		}
+		steps, err := fetchPlanFromMaster(cfg, hostGrains, stateArg)
+		if err != nil {
+			renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+				MinionID: cfg.MinionID,
+				Error:    err.Error(),
+			})
+			os.Exit(1)
+		}
+		if len(steps) == 0 {
+			renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+				MinionID: cfg.MinionID,
+				Output:   "No states matched in top.pps. Nothing to do.",
+			})
+			return
+		}
+		b, _ := yaml.Marshal(steps)
+		renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+			MinionID: cfg.MinionID,
+			Output:   strings.TrimSpace(string(b)),
+		})
+		return
+	}
+
+	if function == "grains.refresh" || function == "saltutil.refresh_grains" {
+		renderer.RenderStandardResponse(os.Stdout, protocol.CommandResponse{
+			MinionID: cfg.MinionID,
+			Output:   "Grains refreshed locally.",
+		})
+		return
+	}
 
 	if function == "state.apply" || function == "state.highstate" {
 		queueMode := reqArgs["queue"] == "true"

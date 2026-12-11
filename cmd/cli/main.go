@@ -33,7 +33,7 @@ import (
 	"pepper/internal/protocol"
 )
 
-var Version = "1.3.1"
+var Version = "1.3.2"
 
 const defaultSocketPath = "/run/pepper/pepper.sock"
 
@@ -41,29 +41,34 @@ const defaultSocketPath = "/run/pepper/pepper.sock"
 func printHelp() {
 	fmt.Printf("Pepper CLI v%s - Master Control Utility\n\n", Version)
 	fmt.Println("Usage:")
-	fmt.Println("  pepper <target> <function> [argument] [--test] [--queue] [--no-color]")
+	fmt.Println("  pepper [-C] <target> <function> [argument] [--test] [--queue] [--batch N|N%] [--no-color]")
 	fmt.Println("  pepper key <list|accept|reject|finger> [minion_id]")
+	fmt.Println("  pepper manage <status|up|down>")
 	fmt.Println("\nTargets:")
-	fmt.Println("  '*'             All connected minions")
-	fmt.Println("  '<'minion_id'>' Specific minion ID")
-	fmt.Println("  '@<group>'      All minions in a Master-defined group")
-	fmt.Println("  'G@<key:value>' All minions matching a host grain")
+	fmt.Println("  '*'                  All connected minions")
+	fmt.Println("  '<minion_id|glob>'   Specific minion ID or glob (e.g. 'web-*')")
+	fmt.Println("  '@<group>'           All minions in a Master-defined group")
+	fmt.Println("  'G@<key:value>'      All minions matching a host grain")
+	fmt.Println("  Compound expressions using 'and', 'or', 'not', and '(...)'")
 	fmt.Println("\nOptions:")
 	fmt.Println("  --test, test=True    Dry-run mode (report changes without modifying target)")
 	fmt.Println("  --queue, queue=True  Wait in queue if another state run is already active")
+	fmt.Println("  -b, --batch <N|N%>   Execute in rolling batches (e.g. --batch 2 or --batch 25%)")
 	fmt.Println("  --no-color           Disable ANSI colors in output")
 	fmt.Println("  -v, --version        Show version and exit")
 	fmt.Println("  -h, --help           Show this help message")
 	fmt.Println("\nExamples:")
+	fmt.Println("  pepper manage status")
 	fmt.Println("  pepper key list")
 	fmt.Println("  pepper key finger")
-	fmt.Println("  pepper key accept backend")
+	fmt.Println("  pepper key accept web-01")
 	fmt.Println("  pepper '*' test.ping")
 	fmt.Println("  pepper '*' grains.items")
-	fmt.Println("  pepper 'G@<key:value>' cmd.run \"uptime\"")
-	fmt.Println("  pepper '*' state.apply highstate --test")
+	fmt.Println("  pepper '*' grains.refresh")
+	fmt.Println("  pepper 'web-01' pillar.items")
+	fmt.Println("  pepper 'web-01' state.show_pps webserver")
+	fmt.Println("  pepper '@critical and G@os:debian and not infra' state.apply highstate --batch 2 --test")
 	fmt.Println("  pepper '*' state.apply highstate queue=True")
-	fmt.Println("  pepper '*' state.highstate")
 }
 
 // resolveSocketPath determines the Master Unix socket path by checking
@@ -87,15 +92,16 @@ func resolveSocketPath(configPaths ...string) string {
 	return defaultSocketPath
 }
 
-// parseCommandArgs extracts --test/test=True, --queue/queue=True, and --no-color
-// flags while respecting -- as a literal argument separator.
+// parseCommandArgs extracts --test/test=True, --queue/queue=True, -b/--batch,
+// and --no-color flags while respecting -- as a literal argument separator.
 func parseCommandArgs(rawArgs []string) (string, map[string]string, bool) {
 	var argParts []string
 	reqArgs := make(map[string]string)
 	noColor := false
 	literalMode := false
 
-	for _, a := range rawArgs {
+	for i := 0; i < len(rawArgs); i++ {
+		a := rawArgs[i]
 		if !literalMode && a == "--" {
 			literalMode = true
 			continue
@@ -112,6 +118,21 @@ func parseCommandArgs(rawArgs []string) (string, map[string]string, bool) {
 			}
 			if lower == "--no-color" {
 				noColor = true
+				continue
+			}
+			if lower == "-b" || lower == "--batch" {
+				if i+1 < len(rawArgs) {
+					i++
+					reqArgs["batch"] = strings.TrimSpace(rawArgs[i])
+				}
+				continue
+			}
+			if strings.HasPrefix(lower, "--batch=") {
+				reqArgs["batch"] = strings.TrimSpace(a[len("--batch="):])
+				continue
+			}
+			if strings.HasPrefix(lower, "batch=") {
+				reqArgs["batch"] = strings.TrimSpace(a[len("batch="):])
 				continue
 			}
 		}
@@ -138,18 +159,28 @@ func main() {
 		return
 	}
 
+	args := os.Args[1:]
+	// Accept optional SaltStack-style -C flag before compound target expressions.
+	if len(args) > 0 && args[0] == "-C" {
+		args = args[1:]
+		if len(args) == 0 {
+			printHelp()
+			os.Exit(1)
+		}
+	}
+
 	var req protocol.CommandRequest
 	noColor := false
-	if os.Args[1] == "key" {
-		if len(os.Args) < 3 {
+	if args[0] == "key" || args[0] == "manage" {
+		if len(args) < 2 {
 			printHelp()
 			os.Exit(1)
 		}
 		req = protocol.CommandRequest{
 			Target:   "master",
-			Function: "key." + os.Args[2],
+			Function: args[0] + "." + args[1],
 		}
-		for _, a := range os.Args[3:] {
+		for _, a := range args[2:] {
 			if strings.EqualFold(a, "--no-color") {
 				noColor = true
 			} else if req.Arg == "" {
@@ -157,17 +188,17 @@ func main() {
 			}
 		}
 	} else {
-		if len(os.Args) < 3 {
+		if len(args) < 2 {
 			printHelp()
 			os.Exit(1)
 		}
 
-		argStr, reqArgs, nc := parseCommandArgs(os.Args[3:])
+		argStr, reqArgs, nc := parseCommandArgs(args[2:])
 		noColor = nc
 
 		req = protocol.CommandRequest{
-			Target:   os.Args[1],
-			Function: os.Args[2],
+			Target:   args[0],
+			Function: args[1],
 			Arg:      argStr,
 			Args:     reqArgs,
 		}

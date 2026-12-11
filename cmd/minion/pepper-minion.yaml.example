@@ -1,5 +1,5 @@
 # ==============================================================================
-# Pepper Minion & pepper-call Configuration (v1.3.1)
+# Pepper Minion & pepper-call Configuration (v1.3.2)
 # Copy this file to /opt/pepper/pepper-minion.yaml (or keep it next to the binary)
 # Both `pepper-minion` and `pepper-call` read this file.
 # ==============================================================================

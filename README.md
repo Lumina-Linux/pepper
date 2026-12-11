@@ -96,30 +96,39 @@ pepper key accept web-01
 ## Common Commands
 
 ```bash
-# Key management
+# Fleet status & key management
+pepper manage status
+pepper manage up
+pepper manage down
 pepper key list
 pepper key finger
 pepper key accept web-01
 pepper key reject web-01
 
-# Connectivity, versions & host grains
+# Connectivity, versions, host grains & pillars
 pepper '*' test.ping
 pepper '*' test.version
 pepper '*' grains.items
 pepper '*' grains.get os
+pepper '*' grains.refresh
+pepper 'web-01' pillar.items
+pepper 'web-01' pillar.get env
 
-# Remote execution (by ID, wildcard, Master @group, or G@ grain)
+# Remote execution (ID, glob, Master @group, G@ grain, or compound expressions)
 pepper '@webservers' cmd.run "uptime"
 pepper 'G@os:debian' cmd.run "uname -r"
+pepper '@critical and G@os:debian and not infra' test.ping
 
-# State management (Master-pushed), --test dry-run & queue=True
+# State management, show_pps inspection, rolling --batch, --test & queue=True
+pepper 'web-01' state.show_pps webserver
 pepper 'web-01' state.apply webserver --test
 pepper 'web-01' state.apply webserver
 pepper 'web-01' state.apply webserver queue=True
-pepper '*' state.apply highstate
-pepper '*' state.highstate --test
+pepper '@webservers' state.apply highstate --batch 2
+pepper '*' state.apply highstate --batch 25% --test
 
 # Local on-demand execution (on the Minion)
+pepper-call state.show_pps highstate
 pepper-call state.apply highstate --test
 pepper-call state.apply highstate queue=True
 pepper-call state.apply highstate
@@ -127,7 +136,9 @@ pepper-call state.apply highstate
 
 ## State Modules & Example Manifest (`.pps`)
 
-* `grains.items` / `grains.get` — inspect auto-detected host facts (`os`, `os_family`, `osrelease`, `arch`, `kernel`, `hostname`, `num_cpus`, `ipv4`) and optional custom `grains:` from `pepper-minion.yaml` (available in templates as `{{ .grains.* }}`)
+* `grains.items` / `grains.get` / `grains.refresh` (`saltutil.refresh_grains`) — inspect or hot-refresh auto-detected host facts (`os`, `os_family`, `osrelease`, `arch`, `kernel`, `hostname`, `num_cpus`, `ipv4`) and optional custom `grains:` from `pepper-minion.yaml` (available in templates as `{{ .grains.* }}`)
+* `pillar.items` / `pillar.get` & `state.show_pps` — inspect Master-merged Pillars and preview compiled `.pps` execution plans before applying
+* `manage.status` / `manage.up` / `manage.down` — see which accepted minions are currently connected vs offline
 * `pkg.installed` / `pkg.removed` / `pkg.latest` — `apt`, `pacman`, `dnf`, `apk` (supports single `name` or bulk `pkgs` lists)
 * `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, binary file support, and colorized unified diffs (set `show_changes: "false"` to suppress diffs for secrets)
 * `file.directory` / `file.absent` / `file.symlink` — idempotent directory, cleanup, and symlink management

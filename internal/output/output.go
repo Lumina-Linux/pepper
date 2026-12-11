@@ -197,8 +197,10 @@ func (r *Renderer) RenderStandardResponse(w io.Writer, res protocol.CommandRespo
 			styled := line
 			trimmed := strings.TrimSpace(line)
 			switch {
-			case trimmed == "True":
+			case trimmed == "True" || strings.HasPrefix(trimmed, "Up ("):
 				styled = r.paint(ansiGreen, line)
+			case strings.HasPrefix(trimmed, "Down ("):
+				styled = r.paint(ansiBoldRed, line)
 			case strings.HasPrefix(trimmed, "[TEST]") || strings.HasPrefix(trimmed, "[WARN]"):
 				styled = r.paint(ansiYellow, line)
 			case strings.HasPrefix(trimmed, "[ERROR]"):

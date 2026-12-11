@@ -797,3 +797,206 @@ step1:
 		t.Fatalf("steps interleaved or out of order: got %v, want %v", execOrder, wantOrder)
 	}
 }
+
+func TestManageStatusUpDownAndBatchSize(t *testing.T) {
+	certDir := t.TempDir()
+	accDir := filepath.Join(certDir, "accepted")
+	_ = os.MkdirAll(accDir, 0700)
+	for _, id := range []string{"m-a", "m-b", "m-c"} {
+		_ = os.WriteFile(filepath.Join(accDir, id+".crt"), []byte("dummy"), 0644)
+	}
+
+	minionsMutex.Lock()
+	connectedMinions["m-a"] = &MinionSession{ID: "m-a"}
+	connectedMinions["m-c"] = &MinionSession{ID: "m-c"}
+	minionsMutex.Unlock()
+	defer func() {
+		minionsMutex.Lock()
+		delete(connectedMinions, "m-a")
+		delete(connectedMinions, "m-c")
+		minionsMutex.Unlock()
+	}()
+
+	cfg := MasterConfig{CertDir: certDir}
+
+	st := handleManageCommand(cfg, protocol.CommandRequest{Function: "manage.status"})
+	if st.Error != "" || !strings.Contains(st.Output, "Up (2):") || !strings.Contains(st.Output, "Down (1):") || !strings.Contains(st.Output, "m-b") {
+		t.Fatalf("unexpected manage.status output:\n%s (err=%s)", st.Output, st.Error)
+	}
+
+	up := handleManageCommand(cfg, protocol.CommandRequest{Function: "manage.up"})
+	if up.Output != "m-a\nm-c" {
+		t.Fatalf("unexpected manage.up output: %q", up.Output)
+	}
+
+	down := handleManageCommand(cfg, protocol.CommandRequest{Function: "manage.down"})
+	if down.Output != "m-b" {
+		t.Fatalf("unexpected manage.down output: %q", down.Output)
+	}
+
+	// computeBatchSize checks
+	if n, err := computeBatchSize("2", 5); err != nil || n != 2 {
+		t.Fatalf("batch 2 of 5 -> %d, %v", n, err)
+	}
+	if n, err := computeBatchSize("25%", 8); err != nil || n != 2 {
+		t.Fatalf("batch 25%% of 8 -> %d, %v", n, err)
+	}
+	if n, err := computeBatchSize("10%", 3); err != nil || n != 1 {
+		t.Fatalf("batch 10%% of 3 should clamp to 1, got %d, %v", n, err)
+	}
+	if _, err := computeBatchSize("0", 3); err == nil {
+		t.Fatal("expected error for batch size 0")
+	}
+	if _, err := computeBatchSize("150%", 3); err == nil {
+		t.Fatal("expected error for batch size > 100%")
+	}
+}
+
+func TestLevel2BatchCompoundPillarShowSLSAndGrainsRefresh(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "states")
+	pillarDir := filepath.Join(tmp, "pillars")
+	_ = os.MkdirAll(stateDir, 0755)
+	_ = os.MkdirAll(pillarDir, 0755)
+
+	_ = os.WriteFile(filepath.Join(pillarDir, "common.yaml"), []byte("env: prod\ndb:\n  host: db.local\n"), 0644)
+	_ = os.WriteFile(filepath.Join(stateDir, "web.pps"), []byte(`
+deploy_cfg:
+  file.managed:
+    - name: /etc/app.conf
+    - content: "env={{ .env }} os={{ .grains.os }}"
+`), 0644)
+
+	cfg := MasterConfig{
+		StateTree:   stateDir,
+		PillarRoots: pillarDir,
+		Nodegroups: map[string][]string{
+			"webservers": {"web-*"},
+		},
+	}
+
+	var inFlight int
+	var maxInFlight int
+	var mu sync.Mutex
+
+	makeMockMinion := func(id string, initialGrains map[string]any) func() {
+		sConn, mConn := net.Pipe()
+		sess := &MinionSession{
+			ID:       id,
+			Conn:     sConn,
+			Grains:   initialGrains,
+			RespChan: make(chan protocol.CommandResponse, 1),
+		}
+		minionsMutex.Lock()
+		connectedMinions[id] = sess
+		minionsMutex.Unlock()
+
+		go func() {
+			r := bufio.NewReader(mConn)
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				var req protocol.CommandRequest
+				if err := json.Unmarshal([]byte(line), &req); err != nil {
+					continue
+				}
+				mu.Lock()
+				inFlight++
+				if inFlight > maxInFlight {
+					maxInFlight = inFlight
+				}
+				mu.Unlock()
+
+				time.Sleep(40 * time.Millisecond)
+
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+
+				if req.Function == "grains.refresh" {
+					sess.RespChan <- protocol.CommandResponse{
+						MinionID: id,
+						Output:   "Grains refreshed successfully.",
+						Grains:   map[string]any{"os": "debian", "role": "canary"},
+					}
+					continue
+				}
+				sess.RespChan <- protocol.CommandResponse{MinionID: id, Output: "ok:" + id}
+			}
+		}()
+
+		return func() {
+			minionsMutex.Lock()
+			delete(connectedMinions, id)
+			minionsMutex.Unlock()
+			_ = sConn.Close()
+			_ = mConn.Close()
+		}
+	}
+
+	defer makeMockMinion("web-01", map[string]any{"os": "debian"})()
+	defer makeMockMinion("web-02", map[string]any{"os": "debian"})()
+	defer makeMockMinion("db-01", map[string]any{"os": "alpine"})()
+
+	runCLI := func(req protocol.CommandRequest) []protocol.CommandResponse {
+		c1, c2 := net.Pipe()
+		go handleCLICommand(c2, cfg)
+		_ = json.NewEncoder(c1).Encode(req)
+		var res []protocol.CommandResponse
+		_ = json.NewDecoder(c1).Decode(&res)
+		_ = c1.Close()
+		return res
+	}
+
+	// 1. Compound targeting: @webservers and G@os:debian and not web-02 -> only web-01
+	compRes := runCLI(protocol.CommandRequest{
+		Target:   "@webservers and G@os:debian and not web-02",
+		Function: "test.ping",
+	})
+	if len(compRes) != 1 || compRes[0].MinionID != "web-01" {
+		t.Fatalf("expected only web-01 to match compound expression, got: %+v", compRes)
+	}
+
+	// 2. Rolling batch execution (--batch 1) must never exceed 1 minion in flight
+	mu.Lock()
+	maxInFlight = 0
+	mu.Unlock()
+	batchRes := runCLI(protocol.CommandRequest{
+		Target:   "web-*",
+		Function: "test.ping",
+		Args:     map[string]string{"batch": "1"},
+	})
+	if len(batchRes) != 2 {
+		t.Fatalf("expected 2 results from batch run, got %d", len(batchRes))
+	}
+	mu.Lock()
+	observedMax := maxInFlight
+	mu.Unlock()
+	if observedMax != 1 {
+		t.Fatalf("expected maxInFlight=1 with batch=1, got %d", observedMax)
+	}
+
+	// 3. pillar.items and pillar.get (nested key)
+	pGet := runCLI(protocol.CommandRequest{Target: "web-01", Function: "pillar.get", Arg: "db.host"})
+	if len(pGet) != 1 || pGet[0].Output != "db.local" {
+		t.Fatalf("unexpected pillar.get response: %+v", pGet)
+	}
+
+	// 4. state.show_pps returns rendered plan without touching minion
+	pps := runCLI(protocol.CommandRequest{Target: "web-01", Function: "state.show_pps", Arg: "web"})
+	if len(pps) != 1 || !strings.Contains(pps[0].Output, "env=prod os=debian") {
+		t.Fatalf("unexpected state.show_pps output: %+v", pps)
+	}
+
+	// 5. grains.refresh updates Master cache so new G@role:canary matches immediately
+	ref := runCLI(protocol.CommandRequest{Target: "web-01", Function: "grains.refresh"})
+	if len(ref) != 1 || ref[0].Error != "" {
+		t.Fatalf("grains.refresh failed: %+v", ref)
+	}
+	canaryRes := runCLI(protocol.CommandRequest{Target: "G@role:canary", Function: "test.ping"})
+	if len(canaryRes) != 1 || canaryRes[0].MinionID != "web-01" {
+		t.Fatalf("expected G@role:canary to match web-01 after grains.refresh, got: %+v", canaryRes)
+	}
+}

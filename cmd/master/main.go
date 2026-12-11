@@ -40,6 +40,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -48,6 +49,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,9 +63,10 @@ import (
 	"pepper/internal/logging"
 	"pepper/internal/output"
 	"pepper/internal/protocol"
+	"pepper/internal/targeting"
 )
 
-var Version = "1.3.1"
+var Version = "1.3.2"
 
 const (
 	configPath        = "pepper-master.yaml"
@@ -95,10 +98,40 @@ type MasterConfig struct {
 type MinionSession struct {
 	ID       string
 	Conn     net.Conn
+	GrainsMu sync.RWMutex
 	Grains   map[string]any
 	RespChan chan protocol.CommandResponse
 	ExecMu   sync.Mutex
 	StateMu  sync.Mutex
+}
+
+// GetGrains returns a shallow snapshot of the minion's current host grains.
+func (m *MinionSession) GetGrains() map[string]any {
+	m.GrainsMu.RLock()
+	defer m.GrainsMu.RUnlock()
+	if m.Grains == nil {
+		return map[string]any{}
+	}
+	cp := make(map[string]any, len(m.Grains))
+	for k, v := range m.Grains {
+		cp[k] = v
+	}
+	return cp
+}
+
+// SetGrains replaces the minion's cached host grains in a concurrency-safe manner.
+func (m *MinionSession) SetGrains(g map[string]any) {
+	m.GrainsMu.Lock()
+	defer m.GrainsMu.Unlock()
+	if g == nil {
+		m.Grains = map[string]any{}
+		return
+	}
+	cp := make(map[string]any, len(g))
+	for k, v := range g {
+		cp[k] = v
+	}
+	m.Grains = cp
 }
 
 // enrollRateLimiter implements a simple per-IP sliding-window rate limiter for /enroll.
@@ -1206,8 +1239,144 @@ func sendStepAndWait(m *MinionSession, stepReq protocol.CommandRequest, timeout 
 	}
 }
 
+// handleManageCommand executes Master-side fleet status queries (manage.status, manage.up, manage.down).
+func handleManageCommand(cfg MasterConfig, req protocol.CommandRequest) protocol.CommandResponse {
+	acceptedDir := filepath.Join(cfg.CertDir, "accepted")
+	acceptedSet := make(map[string]bool)
+	if entries, err := os.ReadDir(acceptedDir); err == nil {
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".crt") {
+				acceptedSet[strings.TrimSuffix(e.Name(), ".crt")] = true
+			}
+		}
+	}
+
+	minionsMutex.Lock()
+	connectedSet := make(map[string]bool, len(connectedMinions))
+	for id := range connectedMinions {
+		connectedSet[id] = true
+	}
+	minionsMutex.Unlock()
+
+	var up, down []string
+	for id := range connectedSet {
+		up = append(up, id)
+	}
+	for id := range acceptedSet {
+		if !connectedSet[id] {
+			down = append(down, id)
+		}
+	}
+	sort.Strings(up)
+	sort.Strings(down)
+
+	switch req.Function {
+	case "manage.up":
+		if len(up) == 0 {
+			return protocol.CommandResponse{MinionID: "master", Output: "(none)"}
+		}
+		return protocol.CommandResponse{MinionID: "master", Output: strings.Join(up, "\n")}
+
+	case "manage.down":
+		if len(down) == 0 {
+			return protocol.CommandResponse{MinionID: "master", Output: "(none)"}
+		}
+		return protocol.CommandResponse{MinionID: "master", Output: strings.Join(down, "\n")}
+
+	case "manage.status":
+		var out strings.Builder
+		fmt.Fprintf(&out, "Up (%d):\n", len(up))
+		if len(up) == 0 {
+			out.WriteString("  (none)\n")
+		} else {
+			for _, id := range up {
+				out.WriteString("  " + id + "\n")
+			}
+		}
+		fmt.Fprintf(&out, "Down (%d):\n", len(down))
+		if len(down) == 0 {
+			out.WriteString("  (none)\n")
+		} else {
+			for _, id := range down {
+				out.WriteString("  " + id + "\n")
+			}
+		}
+		return protocol.CommandResponse{MinionID: "master", Output: strings.TrimSpace(out.String())}
+
+	default:
+		return protocol.CommandResponse{MinionID: "master", Error: "Unknown manage command: " + req.Function}
+	}
+}
+
+// computeBatchSize parses a --batch value ("2" or "25%") into a positive wave size.
+func computeBatchSize(raw string, total int) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return total, nil
+	}
+	if total <= 0 {
+		return 0, nil
+	}
+	if strings.HasSuffix(trimmed, "%") {
+		pctStr := strings.TrimSpace(strings.TrimSuffix(trimmed, "%"))
+		pct, err := strconv.ParseFloat(pctStr, 64)
+		if err != nil || pct <= 0 || pct > 100 {
+			return 0, fmt.Errorf("invalid batch percentage %q (must be between 1%% and 100%%)", raw)
+		}
+		n := int(math.Floor(float64(total) * pct / 100.0))
+		if n < 1 {
+			n = 1
+		}
+		return n, nil
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid batch size %q (must be a positive integer or percentage)", raw)
+	}
+	if n > total {
+		n = total
+	}
+	return n, nil
+}
+
+// formatShowPPS renders a compiled slice of StateSteps into human-readable YAML
+// (truncating large inline file payloads so plans remain easy to inspect).
+func formatShowPPS(steps []protocol.StateStep) string {
+	type displayStep struct {
+		ID       string            `yaml:"id,omitempty"`
+		Function string            `yaml:"function"`
+		Arg      string            `yaml:"arg,omitempty"`
+		Args     map[string]string `yaml:"args,omitempty"`
+		Watch    []string          `yaml:"watch,omitempty"`
+	}
+	view := make([]displayStep, 0, len(steps))
+	for _, s := range steps {
+		argsCopy := make(map[string]string, len(s.Args))
+		for k, v := range s.Args {
+			if k == "content" && len(v) > 200 {
+				argsCopy[k] = fmt.Sprintf("<%d bytes>", len(v))
+			} else {
+				argsCopy[k] = v
+			}
+		}
+		view = append(view, displayStep{
+			ID:       s.ID,
+			Function: s.Function,
+			Arg:      s.Arg,
+			Args:     argsCopy,
+			Watch:    s.Watch,
+		})
+	}
+	b, err := yaml.Marshal(view)
+	if err != nil {
+		return fmt.Sprintf("%v", view)
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // handleCLICommand decodes a command from the pepper CLI socket, resolves matching
-// minions (or handles key.* commands), dispatches steps concurrently, and writes back results.
+// minions (or handles key.*/manage.* commands), dispatches steps (optionally in batches),
+// and writes back results.
 func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	defer cliConn.Close()
 
@@ -1222,6 +1391,12 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		return
 	}
 
+	if strings.HasPrefix(req.Function, "manage.") {
+		resp := handleManageCommand(cfg, req)
+		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{resp})
+		return
+	}
+
 	type targetEntry struct {
 		session *MinionSession
 		groups  []string
@@ -1229,32 +1404,41 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 
 	minionsMutex.Lock()
 	var targets []targetEntry
-	isGroupTarget := strings.HasPrefix(req.Target, "@")
-	targetGroup := strings.TrimPrefix(req.Target, "@")
-	isGrainTarget := strings.HasPrefix(req.Target, "G@")
+	var matchErr error
 
-	for id, session := range connectedMinions {
-		groups := resolveGroupsForMinion(cfg, id)
-		if req.Target == "*" || req.Target == id {
-			targets = append(targets, targetEntry{session: session, groups: groups})
-			continue
-		}
-		if isGrainTarget {
-			if grains.Match(session.Grains, req.Target) {
-				targets = append(targets, targetEntry{session: session, groups: groups})
+	// Validate expression syntax even if no minions are connected.
+	if _, err := targeting.Match(req.Target, targeting.MinionView{ID: "_syntax_check"}); err != nil {
+		matchErr = err
+	} else {
+		for id, session := range connectedMinions {
+			groups := resolveGroupsForMinion(cfg, id)
+			matched, err := targeting.Match(req.Target, targeting.MinionView{
+				ID:     id,
+				Groups: groups,
+				Grains: session.GetGrains(),
+			})
+			if err != nil {
+				matchErr = err
+				break
 			}
-			continue
-		}
-		if isGroupTarget {
-			for _, g := range groups {
-				if g == targetGroup {
-					targets = append(targets, targetEntry{session: session, groups: groups})
-					break
-				}
+			if matched {
+				targets = append(targets, targetEntry{session: session, groups: groups})
 			}
 		}
 	}
 	minionsMutex.Unlock()
+
+	if matchErr != nil {
+		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{{
+			MinionID: req.Target,
+			Error:    fmt.Sprintf("Invalid target expression: %v", matchErr),
+		}})
+		return
+	}
+
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].session.ID < targets[j].session.ID
+	})
 
 	var results []protocol.CommandResponse
 	if len(targets) == 0 {
@@ -1267,141 +1451,201 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		return
 	}
 
+	batchSize, err := computeBatchSize(req.Args["batch"], len(targets))
+	if err != nil {
+		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{{
+			MinionID: "master",
+			Error:    err.Error(),
+		}})
+		return
+	}
+
 	isStateRun := req.Function == "state.apply" || req.Function == "state.highstate"
 	queueMode := strings.EqualFold(req.Args["queue"], "true")
 	testMode := strings.EqualFold(req.Args["test"], "true")
 
-	slog.Info("dispatching command", "target", req.Target, "function", req.Function, "arg", req.Arg, "test", testMode, "queue", queueMode, "matched_minions", len(targets))
+	slog.Info("dispatching command", "target", req.Target, "function", req.Function, "arg", req.Arg, "test", testMode, "queue", queueMode, "batch", req.Args["batch"], "matched_minions", len(targets))
 
-	var wg sync.WaitGroup
 	var resultsMu sync.Mutex
 
-	for _, target := range targets {
-		wg.Add(1)
-		go func(m *MinionSession, groups []string) {
-			defer wg.Done()
+	runForTarget := func(m *MinionSession, groups []string) protocol.CommandResponse {
+		// Master-side utility functions (do not require round-trip execution on minion).
+		switch req.Function {
+		case "pillar.items":
+			pData := loadPillarForMinion(cfg.PillarRoots, m.ID, groups)
+			return protocol.CommandResponse{MinionID: m.ID, Output: grains.FormatValue(pData)}
 
-			if isStateRun {
-				if !m.StateMu.TryLock() {
-					if !queueMode {
-						resultsMu.Lock()
-						results = append(results, protocol.CommandResponse{
-							MinionID: m.ID,
-							Error:    "Another state run is already in progress on this minion (pass queue=true or --queue to wait)",
-						})
-						resultsMu.Unlock()
-						return
-					}
-					slog.Info("state run queued waiting for active state on minion", "minion_id", m.ID, "state", req.Arg)
-					m.StateMu.Lock()
-				}
-				defer m.StateMu.Unlock()
+		case "pillar.get":
+			key := strings.TrimSpace(req.Arg)
+			if key == "" {
+				key = strings.TrimSpace(req.Args["key"])
 			}
+			if key == "" {
+				return protocol.CommandResponse{MinionID: m.ID, Error: "pillar.get requires a pillar key argument"}
+			}
+			pData := loadPillarForMinion(cfg.PillarRoots, m.ID, groups)
+			val, ok := grains.Get(pData, key)
+			if !ok {
+				return protocol.CommandResponse{MinionID: m.ID, Output: ""}
+			}
+			return protocol.CommandResponse{MinionID: m.ID, Output: grains.FormatValue(val)}
 
-			var combinedOutputs []string
-			combinedChanges := make(map[string]string)
-			var stateResults []protocol.StateResult
-			var stepError string
+		case "state.show_pps":
+			stateArg := req.Arg
+			if stateArg == "" {
+				stateArg = "highstate"
+			}
+			steps, err := buildStateSteps(cfg, m.ID, groups, m.GetGrains(), stateArg)
+			if err != nil {
+				return protocol.CommandResponse{MinionID: m.ID, Error: err.Error()}
+			}
+			if len(steps) == 0 {
+				return protocol.CommandResponse{MinionID: m.ID, Output: "No states matched in top.pps. Nothing to do."}
+			}
+			return protocol.CommandResponse{MinionID: m.ID, Output: formatShowPPS(steps)}
+		}
 
-			var steps []protocol.StateStep
-			if isStateRun {
-				stateArg := req.Arg
-				if req.Function == "state.highstate" {
-					stateArg = "highstate"
+		if isStateRun {
+			if !m.StateMu.TryLock() {
+				if !queueMode {
+					return protocol.CommandResponse{
+						MinionID: m.ID,
+						Error:    "Another state run is already in progress on this minion (pass queue=true or --queue to wait)",
+					}
 				}
-				var err error
-				steps, err = buildStateSteps(cfg, m.ID, groups, m.Grains, stateArg)
+				slog.Info("state run queued waiting for active state on minion", "minion_id", m.ID, "state", req.Arg)
+				m.StateMu.Lock()
+			}
+			defer m.StateMu.Unlock()
+		}
+
+		var combinedOutputs []string
+		combinedChanges := make(map[string]string)
+		var stateResults []protocol.StateResult
+		var stepError string
+
+		var steps []protocol.StateStep
+		if isStateRun {
+			stateArg := req.Arg
+			if req.Function == "state.highstate" {
+				stateArg = "highstate"
+			}
+			var err error
+			steps, err = buildStateSteps(cfg, m.ID, groups, m.GetGrains(), stateArg)
+			if err != nil {
+				stepError = err.Error()
+			} else if len(steps) == 0 {
+				return protocol.CommandResponse{
+					MinionID: m.ID,
+					Output:   "No states matched in top.pps. Nothing to do.",
+				}
+			}
+		} else {
+			steps = append(steps, protocol.StateStep{
+				Function: req.Function,
+				Arg:      req.Arg,
+				Args:     req.Args,
+			})
+		}
+
+		if stepError == "" {
+			for _, step := range steps {
+				stepArgs := make(map[string]string, len(step.Args))
+				for k, v := range step.Args {
+					stepArgs[k] = v
+				}
+
+				if testMode {
+					stepArgs["test"] = "true"
+				}
+				if isStateRun {
+					stepArgs["state_run"] = "true"
+					if queueMode {
+						stepArgs["queue"] = "true"
+					}
+				}
+
+				if step.Function == "service.running" && protocol.MatchesWatch(step, combinedChanges) {
+					stepArgs["reload"] = "true"
+				}
+
+				stepReq := protocol.CommandRequest{
+					Target:   m.ID,
+					Function: step.Function,
+					Arg:      step.Arg,
+					Args:     stepArgs,
+				}
+
+				stepStart := time.Now()
+				resp, err := sendStepAndWait(m, stepReq, 120*time.Second)
+				elapsed := time.Since(stepStart)
 				if err != nil {
 					stepError = err.Error()
-				} else if len(steps) == 0 {
-					resultsMu.Lock()
-					results = append(results, protocol.CommandResponse{
-						MinionID: m.ID,
-						Output:   "No states matched in top.pps. Nothing to do.",
-					})
-					resultsMu.Unlock()
-					return
+					if isStateRun {
+						stateResults = append(stateResults, output.BuildStateResult(step, protocol.CommandResponse{
+							MinionID: m.ID,
+							Error:    stepError,
+						}, testMode, elapsed))
+					}
+					break
 				}
-			} else {
-				steps = append(steps, protocol.StateStep{
-					Function: req.Function,
-					Arg:      req.Arg,
-					Args:     req.Args,
-				})
-			}
 
-			if stepError == "" {
-				for _, step := range steps {
-					stepArgs := make(map[string]string, len(step.Args))
-					for k, v := range step.Args {
-						stepArgs[k] = v
-					}
+				// If minion returned refreshed grains (grains.refresh / saltutil.refresh_grains),
+				// update the Master's cached grains immediately without reconnecting.
+				if len(resp.Grains) > 0 {
+					m.SetGrains(resp.Grains)
+					slog.Info("updated cached grains for minion", "minion_id", m.ID)
+				}
 
-					if testMode {
-						stepArgs["test"] = "true"
-					}
-					if isStateRun {
-						stepArgs["state_run"] = "true"
-						if queueMode {
-							stepArgs["queue"] = "true"
-						}
-					}
-
-					if step.Function == "service.running" && protocol.MatchesWatch(step, combinedChanges) {
-						stepArgs["reload"] = "true"
-					}
-
-					stepReq := protocol.CommandRequest{
-						Target:   m.ID,
-						Function: step.Function,
-						Arg:      step.Arg,
-						Args:     stepArgs,
-					}
-
-					stepStart := time.Now()
-					resp, err := sendStepAndWait(m, stepReq, 120*time.Second)
-					elapsed := time.Since(stepStart)
-					if err != nil {
-						stepError = err.Error()
-						if isStateRun {
-							stateResults = append(stateResults, output.BuildStateResult(step, protocol.CommandResponse{
-								MinionID: m.ID,
-								Error:    stepError,
-							}, testMode, elapsed))
-						}
-						break
-					}
-
-					if isStateRun {
-						stateResults = append(stateResults, output.BuildStateResult(step, resp, testMode, elapsed))
-					} else if resp.Output != "" {
-						combinedOutputs = append(combinedOutputs, resp.Output)
-					}
-					for k, v := range resp.Changes {
-						combinedChanges[k] = v
-					}
-					if resp.Error != "" {
-						stepError = resp.Error
-						break
-					}
+				if isStateRun {
+					stateResults = append(stateResults, output.BuildStateResult(step, resp, testMode, elapsed))
+				} else if resp.Output != "" {
+					combinedOutputs = append(combinedOutputs, resp.Output)
+				}
+				for k, v := range resp.Changes {
+					combinedChanges[k] = v
+				}
+				if resp.Error != "" {
+					stepError = resp.Error
+					break
 				}
 			}
+		}
 
-			finalResp := protocol.CommandResponse{
-				MinionID: m.ID,
-				Output:   strings.Join(combinedOutputs, "\n"),
-				Changes:  combinedChanges,
-				States:   stateResults,
-				Error:    stepError,
-			}
-
-			resultsMu.Lock()
-			results = append(results, finalResp)
-			resultsMu.Unlock()
-		}(target.session, target.groups)
+		return protocol.CommandResponse{
+			MinionID: m.ID,
+			Output:   strings.Join(combinedOutputs, "\n"),
+			Changes:  combinedChanges,
+			States:   stateResults,
+			Error:    stepError,
+		}
 	}
 
-	wg.Wait()
+	// Execute matched targets in sequential waves of size batchSize (rolling updates).
+	for start := 0; start < len(targets); start += batchSize {
+		end := start + batchSize
+		if end > len(targets) {
+			end = len(targets)
+		}
+		wave := targets[start:end]
+		if batchSize < len(targets) {
+			slog.Info("executing batch wave", "wave_start", start+1, "wave_end", end, "total", len(targets))
+		}
+
+		var wg sync.WaitGroup
+		for _, target := range wave {
+			wg.Add(1)
+			go func(m *MinionSession, groups []string) {
+				defer wg.Done()
+				finalResp := runForTarget(m, groups)
+				resultsMu.Lock()
+				results = append(results, finalResp)
+				resultsMu.Unlock()
+			}(target.session, target.groups)
+		}
+		wg.Wait()
+	}
+
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].MinionID < results[j].MinionID
 	})
