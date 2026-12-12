@@ -1,6 +1,13 @@
-# Pepper
+<p align="center">
+  <img src="assets/pepper-banner.jpg" alt="Pepper — Lightweight Orchestration & Configuration Management" width="780">
+</p>
 
-[![CI](https://github.com/Lumina-Linux/pepper/actions/workflows/ci.yml/badge.svg)](https://github.com/Lumina-Linux/pepper/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/Lumina-Linux/pepper/actions/workflows/ci.yml"><img src="https://github.com/Lumina-Linux/pepper/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lumina-Linux/pepper/releases/latest"><img src="https://img.shields.io/github/v/release/Lumina-Linux/pepper?color=e63946&label=release" alt="Latest Release"></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white" alt="Go 1.21+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Lumina-Linux/pepper" alt="License: GPL-3.0-or-later"></a>
+</p>
 
 Lightweight, zero-bloat configuration management and remote execution orchestrator written in Go. Built as a modern, single-binary alternative to SaltStack with strict **mTLS 1.3** transport, **CSR-based** node enrollment, and **Master-authoritative** nodegroups.
 
