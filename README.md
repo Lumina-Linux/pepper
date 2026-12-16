@@ -60,6 +60,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/amd64/pepper-call ./cmd/p
 * Nodegroups: `/opt/pepper/groups.yaml` (from `cmd/master/groups.yaml.example`)
 * State tree: `/opt/pepper/states/` (`top.pps`, `*.pps`, and files referenced via `pepper://...`)
 * Pillars: `/opt/pepper/pillars/` (`common.yaml`, `groups/<group>.yaml`, `minions/<minion_id>.yaml`)
+* Job cache: `/var/cache/pepper/jobs/<jid>/` (`meta.json` + `<minion_id>.json`, retention controlled by `jobs_retention`)
+* Release binaries (optional, for `minion.upgrade`): `/var/lib/pepper/releases/<version>/` (`pepper-minion-<os>-<arch>` and optional `pepper-call-<os>-<arch>`)
 * Auto-managed: `/opt/pepper/certs/` (`0700`), `/run/pepper/pepper.sock` (`0600`), and optional `log_file` (e.g. `/var/log/pepper/master.log`)
 
 ### Minion (`/opt/pepper`)
@@ -131,6 +133,7 @@ pepper '@critical and G@os:debian and not infra' test.ping
 # Master-driven minion binary upgrades (requires allow_self_upgrade: true on minion)
 pepper '*' minion.upgrade --test
 pepper '*' minion.upgrade --batch 10%
+pepper 'web-01' minion.upgrade --force
 
 # State management, show_pps, rolling --batch, --async, --out json|ndjson, --test & queue=True
 pepper 'web-01' state.show_pps webserver
@@ -188,8 +191,16 @@ nginx_site_conf:
   file.managed:
     - name: /etc/nginx/conf.d/app.conf
     - mode: "0644"
+    - require:
+        - nginx_conf_dir
     - content: |
         # Managed by Pepper for {{ .minion_id }} ({{ .grains.os }}/{{ .grains.arch }}, env: {{ .env }})
+
+validate_nginx_conf:
+  cmd.run:
+    - name: nginx -t
+    - onchanges:
+        - nginx_site_conf
 
 init_dhparam:
   cmd.run:
@@ -199,10 +210,65 @@ init_dhparam:
 ensure_nginx_running:
   service.running:
     - name: nginx
+    - require:
+        - install_nginx
+        - validate_nginx_conf
     - watch:
         - /etc/nginx/nginx.conf
         - /etc/nginx/conf.d/app.conf
 ```
+
+## Self-Upgrading Minions (`minion.upgrade`)
+
+Pepper can push verified `pepper-minion` (and optional companion `pepper-call`) binary upgrades directly from the Master over the existing mTLS 1.3 tunnel, matching each node's `kernel` and `arch` grains to the Master's running version:
+
+1. **Stage release binaries on the Master** under `releases_dir` (default `/var/lib/pepper/releases`):
+
+```text
+/var/lib/pepper/releases/1.5.0/
+├── pepper-minion-linux-amd64
+├── pepper-minion-linux-arm64
+├── pepper-call-linux-amd64      # optional: upgraded alongside pepper-minion
+└── pepper-call-linux-arm64      # optional
+```
+
+2. **Opt in on target Minions** by setting `allow_self_upgrade: true` in `/opt/pepper/pepper-minion.yaml` (disabled by default for safety). If you harden `pepper-minion.service` with `ProtectSystem=strict`, grant write access to the binary directory (e.g. `ReadWritePaths=/usr/local/bin`).
+3. **Audit and roll out** on demand, or enable automatic upgrades on connect:
+
+```bash
+# Preview which minions are outdated without transferring binaries
+pepper '*' minion.upgrade --test
+
+# Rolling upgrade in 10% waves
+pepper '*' minion.upgrade --batch 10%
+
+# Reinstall or target a specific staged version
+pepper 'web-01' minion.upgrade 1.5.0 --force
+```
+
+To upgrade mismatched minions automatically when they register, set `auto_upgrade_minions: true` and `max_concurrent_upgrades: 5` in `pepper-master.yaml`.
+
+**Safety pipeline on every upgrade:**
+* Streams in 256 KiB chunks over authenticated mTLS 1.3 into a temporary file on the same filesystem.
+* Verifies the **SHA-256** digest end-to-end before touching the live binary.
+* Executes `<tmp> --version` as a pre-swap smoke test to confirm executable integrity, architecture match, and expected version.
+* Backs up the running binary to `<exe>.prev`, performs an atomic `rename` swap, replies to the Master, and restarts cleanly (`systemd` `Restart=always` or `syscall.Exec`).
+
+## Scalability, Caching & Observability
+
+Pepper is designed to scale cleanly to multi-thousand-node fleets without external brokers or runtimes:
+
+* **Anti-thundering-herd reconnects:** Minions reconnect using exponential backoff (`2s` → `60s`) with ±30% `crypto/rand` jitter so Master restarts do not synchronize TLS handshakes across the fleet.
+* **Live NDJSON streaming:** `pepper-master` streams each minion's result to `pepper` as soon as it finishes (`--out text`, `--out json`, or `--out ndjson`).
+* **Per-minion job cache:** Results are written incrementally under `<jobs_dir>/<jid>/meta.json` and `<jobs_dir>/<jid>/<minion_id>.json` (configurable `jobs_retention`, backward-compatible with legacy v1.4 flat files).
+* **Zero-transfer unchanged files & chunking:** `file.managed` runs a lightweight SHA-256 pre-check first (transferring 0 file bytes when unchanged) and automatically streams files larger than 256 KiB in verified chunks.
+* **Master cache & concurrency tuning:** `.pps`, `groups.yaml`, `pillar`, and state files are cached in memory with automatic `mtime`/size validation and can be flushed manually via `SIGHUP` (`kill -HUP <pid>`). Tune `max_concurrent_targets`, `max_pending_csrs`, and `LimitNOFILE=65536` (included in `contrib/systemd/pepper-master.service`) for large fleets.
+* **Prometheus `/metrics` endpoint:** Set `metrics_addr: "127.0.0.1:9105"` in `pepper-master.yaml` to expose stdlib Prometheus text metrics:
+  * `pepper_master_info`, `pepper_connected_minions`, `pepper_accepted_minions`, `pepper_pending_csrs`, `pepper_certs_expiring_soon`
+  * `pepper_minion_connections_total`, `pepper_minion_disconnects_total`, `pepper_active_jobs`
+  * `pepper_commands_total`, `pepper_command_errors_total`, `pepper_command_duration_seconds_{sum,count}`
+  * `pepper_file_hash_cache_hits_total`, `pepper_file_transfers_total`, `pepper_minion_upgrades_total`, `pepper_minion_upgrade_errors_total`
+  * `pepper_cached_files`, `pepper_goroutines`, `pepper_mem_alloc_bytes`
 
 ## Grains (Host Facts)
 
@@ -216,6 +282,10 @@ Each Minion automatically collects host facts on startup (`id`, `hostname`, `ker
 ## Logging
 
 Both `pepper-master` and `pepper-minion` emit structured `log/slog` logs (`debug`, `info`, `warn`, `error`) to `stdout` (ready for `systemd`/`journalctl`). Set `log_file` in their respective YAML configs (e.g. `/var/log/pepper/master.log` or `/var/log/pepper/minion.log`) to simultaneously append logs to disk.
+
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for completed milestones and planned v2.0 High Availability & multi-region features.
 
 ## License
 
