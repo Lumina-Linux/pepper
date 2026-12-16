@@ -31,6 +31,7 @@ const (
 	maxOutputLines      = 80   // Keep terminal output readable
 )
 
+// opKind identifies whether a diff line was unchanged, deleted, or inserted.
 type opKind byte
 
 const (
@@ -39,6 +40,7 @@ const (
 	opInsert opKind = '+'
 )
 
+// editOp represents a single line-level diff operation produced by LCS backtracking.
 type editOp struct {
 	kind opKind
 	line string
@@ -146,6 +148,7 @@ func computeLCSDiff(a, b []string) []editOp {
 	return ops
 }
 
+// hunk marks an inclusive range of editOp indices grouped into one unified diff hunk.
 type hunk struct {
 	startIdx int
 	endIdx   int

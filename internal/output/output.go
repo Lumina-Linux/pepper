@@ -182,6 +182,15 @@ func formatDuration(ms int64) string {
 	return fmt.Sprintf("%dms", ms)
 }
 
+// RenderCommandResponse renders a single CommandResponse (either a state run or
+// a regular execution command) and returns true if the response reported an error.
+func (r *Renderer) RenderCommandResponse(w io.Writer, res protocol.CommandResponse) bool {
+	if len(res.States) > 0 {
+		return r.RenderStateRun(w, res.MinionID, res.States, res.Error)
+	}
+	return r.RenderStandardResponse(w, res)
+}
+
 // RenderCommandResponses renders a list of CommandResponses (both state runs and
 // regular execution commands) and returns true if any minion reported an error.
 func (r *Renderer) RenderCommandResponses(w io.Writer, results []protocol.CommandResponse) bool {
@@ -190,13 +199,7 @@ func (r *Renderer) RenderCommandResponses(w io.Writer, results []protocol.Comman
 		if i > 0 {
 			fmt.Fprintln(w)
 		}
-		if len(res.States) > 0 {
-			if r.RenderStateRun(w, res.MinionID, res.States, res.Error) {
-				hadError = true
-			}
-			continue
-		}
-		if r.RenderStandardResponse(w, res) {
+		if r.RenderCommandResponse(w, res) {
 			hadError = true
 		}
 	}

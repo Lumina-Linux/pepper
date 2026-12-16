@@ -91,6 +91,21 @@ func ExecuteWithGrains(minionID, binName, version string, hostGrains map[string]
 	case "file.managed":
 		return execFileManaged(minionID, req, testMode)
 
+	case "file.check_hash":
+		return execFileCheckHash(minionID, req, testMode)
+
+	case "file.chunk_begin":
+		return execFileChunkBegin(minionID, req)
+
+	case "file.chunk_write":
+		return execFileChunkWrite(minionID, req)
+
+	case "file.chunk_commit":
+		return execFileChunkCommit(minionID, req, testMode)
+
+	case "file.chunk_abort":
+		return execFileChunkAbort(minionID, req)
+
 	case "file.directory":
 		return execFileDirectory(minionID, req, testMode)
 

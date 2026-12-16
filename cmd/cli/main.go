@@ -21,11 +21,15 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -33,7 +37,7 @@ import (
 	"pepper/internal/protocol"
 )
 
-var Version = "1.4.0"
+var Version = "1.5.0"
 
 const defaultSocketPath = "/run/pepper/pepper.sock"
 
@@ -56,7 +60,7 @@ func printHelp() {
 	fmt.Println("  --queue, queue=True  Wait in queue if another state run is already active")
 	fmt.Println("  --async              Run asynchronously and return a Job ID (JID) immediately")
 	fmt.Println("  -b, --batch <N|N%>   Execute in rolling batches (e.g. --batch 2 or --batch 25%)")
-	fmt.Println("  -o, --out <text|json> Output format (default: text)")
+	fmt.Println("  -o, --out <text|json|ndjson> Output format (default: text)")
 	fmt.Println("  --no-color           Disable ANSI colors in output")
 	fmt.Println("  -v, --version        Show version and exit")
 	fmt.Println("  -h, --help           Show this help message")
@@ -68,6 +72,7 @@ func printHelp() {
 	fmt.Println("  pepper key finger")
 	fmt.Println("  pepper key accept web-01")
 	fmt.Println("  pepper '*' test.ping --out json")
+	fmt.Println("  pepper '*' minion.upgrade --batch 10% --test")
 	fmt.Println("  pepper '*' grains.items")
 	fmt.Println("  pepper '*' grains.refresh")
 	fmt.Println("  pepper 'web-01' pillar.items")
@@ -127,6 +132,10 @@ func parseCommandArgs(rawArgs []string) (string, map[string]string, bool, string
 				reqArgs["async"] = "true"
 				continue
 			}
+			if lower == "--force" || lower == "force=true" {
+				reqArgs["force"] = "true"
+				continue
+			}
 			if lower == "--no-color" {
 				noColor = true
 				continue
@@ -164,8 +173,97 @@ func parseCommandArgs(rawArgs []string) (string, map[string]string, bool, string
 	return strings.Join(argParts, " "), reqArgs, noColor, outFormat
 }
 
+// consumeCLIResponses reads either an NDJSON stream of CommandResponse objects
+// (v1.5+ Master) or a legacy JSON array of CommandResponses (v1.4 Master) from r,
+// rendering output according to outFormat ("text", "json", or "ndjson") and returning
+// true if any minion reported an error.
+func consumeCLIResponses(r io.Reader, outFormat string, noColor bool, out io.Writer) (bool, error) {
+	br := bufio.NewReader(r)
+
+	// Peek past leading whitespace to detect whether the Master sent a legacy JSON array or NDJSON stream.
+	var firstByte byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return false, err
+		}
+		if !unicode.IsSpace(rune(b)) {
+			firstByte = b
+			if err := br.UnreadByte(); err != nil {
+				return false, err
+			}
+			break
+		}
+	}
+
+	renderer := output.NewRenderer(output.ShouldUseColor(noColor))
+	hadError := false
+	renderedCount := 0
+	var collected []protocol.CommandResponse
+
+	emitOne := func(res protocol.CommandResponse) error {
+		if res.Error != "" {
+			hadError = true
+		}
+		switch outFormat {
+		case "json":
+			collected = append(collected, res)
+		case "ndjson":
+			if err := json.NewEncoder(out).Encode(res); err != nil {
+				return err
+			}
+		default:
+			if renderedCount > 0 {
+				fmt.Fprintln(out)
+			}
+			if renderer.RenderCommandResponse(out, res) {
+				hadError = true
+			}
+		}
+		renderedCount++
+		return nil
+	}
+
+	dec := json.NewDecoder(br)
+	if firstByte == '[' {
+		var legacy []protocol.CommandResponse
+		if err := dec.Decode(&legacy); err != nil {
+			return false, err
+		}
+		for _, res := range legacy {
+			if err := emitOne(res); err != nil {
+				return hadError, err
+			}
+		}
+	} else {
+		for {
+			var res protocol.CommandResponse
+			if err := dec.Decode(&res); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return hadError, err
+			}
+			if err := emitOne(res); err != nil {
+				return hadError, err
+			}
+		}
+	}
+
+	if outFormat == "json" {
+		if collected == nil {
+			collected = []protocol.CommandResponse{}
+		}
+		if err := output.RenderJSON(out, collected); err != nil {
+			return hadError, err
+		}
+	}
+
+	return hadError, nil
+}
+
 // main parses CLI arguments, sends the CommandRequest to pepper-master over the
-// Unix control socket, and prints the aggregated minion responses.
+// Unix control socket, and prints the streamed minion responses.
 func main() {
 	if len(os.Args) < 2 {
 		printHelp()
@@ -225,6 +323,8 @@ func main() {
 		}
 	}
 
+	req.Stream = true
+
 	socketPath := resolveSocketPath("pepper-master.yaml", "/opt/pepper/pepper-master.yaml")
 
 	conn, err := net.Dial("unix", socketPath)
@@ -239,27 +339,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	var results []protocol.CommandResponse
-	if err := json.NewDecoder(conn).Decode(&results); err != nil {
+	hadError, err := consumeCLIResponses(conn, outFormat, noColor, os.Stdout)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed to read response from Master: %v\n", err)
 		os.Exit(1)
 	}
-
-	if outFormat == "json" {
-		if err := output.RenderJSON(os.Stdout, results); err != nil {
-			fmt.Fprintf(os.Stderr, "[!] Failed to encode JSON output: %v\n", err)
-			os.Exit(1)
-		}
-		for _, r := range results {
-			if r.Error != "" {
-				os.Exit(1)
-			}
-		}
-		return
-	}
-
-	renderer := output.NewRenderer(output.ShouldUseColor(noColor))
-	if renderer.RenderCommandResponses(os.Stdout, results) {
+	if hadError {
 		os.Exit(1)
 	}
 }

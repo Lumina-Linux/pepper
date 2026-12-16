@@ -68,35 +68,43 @@ import (
 	"pepper/internal/targeting"
 )
 
-var Version = "1.4.0"
+var Version = "1.5.0"
 
 const (
 	configPath        = "pepper-master.yaml"
 	defaultSocketPath = "/run/pepper/pepper.sock"
 	maxControlLine    = 64 * 1024        // 64 KiB for REGISTER / FETCH_PLAN / RENEW_CERT
 	maxResponseLine   = 16 * 1024 * 1024 // 16 MiB for module responses
-	maxPendingCSRs    = 100              // Cap pending CSR files to prevent disk flooding
-	certRenewWindow   = 30 * 24 * time.Hour
+	defaultMaxPendingCSRs = 100 // Default cap on pending CSR files to prevent disk flooding
+	defaultReleasesDir    = "/var/lib/pepper/releases"
+	certRenewWindow       = 30 * 24 * time.Hour
 )
 
 // MasterConfig holds the YAML configuration for pepper-master.
 type MasterConfig struct {
-	MasterHost       string              `yaml:"master_host"`
-	MasterPort       int                 `yaml:"master_port"`
-	EnrollPort       int                 `yaml:"enroll_port"`
-	EnrollToken      string              `yaml:"enroll_token"`
-	EnrollTLS        bool                `yaml:"enroll_tls"`
-	CertDir          string              `yaml:"cert_dir"`
-	StateTree        string              `yaml:"state_tree"`
-	PillarRoots      string              `yaml:"pillar_roots"`
-	GroupsFile       string              `yaml:"groups_file"`
-	Nodegroups       map[string][]string `yaml:"nodegroups"`
-	SocketPath       string              `yaml:"socket_path"`
-	JobsDir          string              `yaml:"jobs_dir"`
-	HeartbeatSeconds int                 `yaml:"heartbeat_seconds"`
-	LogFile          string              `yaml:"log_file"`
-	LogLevel         string              `yaml:"log_level"`
-	CertSANs         []string            `yaml:"cert_sans"`
+	MasterHost            string              `yaml:"master_host"`
+	MasterPort            int                 `yaml:"master_port"`
+	EnrollPort            int                 `yaml:"enroll_port"`
+	EnrollToken           string              `yaml:"enroll_token"`
+	EnrollTLS             bool                `yaml:"enroll_tls"`
+	CertDir               string              `yaml:"cert_dir"`
+	StateTree             string              `yaml:"state_tree"`
+	PillarRoots           string              `yaml:"pillar_roots"`
+	GroupsFile            string              `yaml:"groups_file"`
+	Nodegroups            map[string][]string `yaml:"nodegroups"`
+	SocketPath            string              `yaml:"socket_path"`
+	JobsDir               string              `yaml:"jobs_dir"`
+	JobsRetention         int                 `yaml:"jobs_retention"`
+	HeartbeatSeconds      int                 `yaml:"heartbeat_seconds"`
+	MaxPendingCSRs        int                 `yaml:"max_pending_csrs"`
+	MaxConcurrentTargets  int                 `yaml:"max_concurrent_targets"`
+	MetricsAddr           string              `yaml:"metrics_addr"`
+	ReleasesDir           string              `yaml:"releases_dir"`
+	AutoUpgradeMinions    bool                `yaml:"auto_upgrade_minions"`
+	MaxConcurrentUpgrades int                 `yaml:"max_concurrent_upgrades"`
+	LogFile               string              `yaml:"log_file"`
+	LogLevel              string              `yaml:"log_level"`
+	CertSANs              []string            `yaml:"cert_sans"`
 }
 
 // MinionSession represents an active mTLS connection and multiplexed command channels for a connected minion.
@@ -251,7 +259,7 @@ func getJobStore(cfg MasterConfig) *jobs.Store {
 	jobStoreMu.Lock()
 	defer jobStoreMu.Unlock()
 	if jobStore == nil {
-		jobStore = jobs.NewStore(cfg.JobsDir)
+		jobStore = jobs.NewStoreWithRetention(cfg.JobsDir, cfg.JobsRetention)
 	}
 	return jobStore
 }
@@ -359,6 +367,33 @@ func main() {
 		os.Exit(1)
 	}
 
+	var metricsServer *http.Server
+	if strings.TrimSpace(cfg.MetricsAddr) != "" {
+		metricsMux := http.NewServeMux()
+		metricsMux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+			handleMetricsHTTP(w, r, cfg)
+		})
+		metricsServer = &http.Server{
+			Addr:              strings.TrimSpace(cfg.MetricsAddr),
+			Handler:           metricsMux,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
+		go func() {
+			slog.Info("Prometheus metrics endpoint active", "addr", metricsServer.Addr, "path", "/metrics")
+			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("metrics HTTP server error", "err", err)
+			}
+		}()
+	}
+
+	startReloadSignalHandler(func() {
+		masterFileCache.InvalidateAll()
+		slog.Info("received SIGHUP; flushed in-memory state/pillar/groups cache")
+	})
+
 	slog.Info("pepper-master listening for mTLS 1.3 connections", "addr", listenAddr)
 
 	sigChan := make(chan os.Signal, 1)
@@ -370,6 +405,9 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = enrollServer.Shutdown(ctx)
+		if metricsServer != nil {
+			_ = metricsServer.Shutdown(ctx)
+		}
 		_ = tcpListener.Close()
 		_ = ctrlListener.Close()
 		_ = os.Remove(sockPath)
@@ -812,7 +850,7 @@ func readStateTreeFile(stateTree, rawSource string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid source path %s: %v", rawSource, err)
 	}
-	data, err := os.ReadFile(fullPath)
+	data, err := masterFileCache.ReadFile(fullPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read source file %s: %v", fullPath, err)
 	}
@@ -833,11 +871,11 @@ func loadNodegroups(cfg MasterConfig) map[string][]string {
 	var data []byte
 	var err error
 	if cfg.GroupsFile != "" {
-		data, err = os.ReadFile(cfg.GroupsFile)
+		data, err = masterFileCache.ReadFile(cfg.GroupsFile)
 	} else {
-		data, err = os.ReadFile("groups.yaml")
+		data, err = masterFileCache.ReadFile("groups.yaml")
 		if err != nil {
-			data, err = os.ReadFile("/opt/pepper/groups.yaml")
+			data, err = masterFileCache.ReadFile("/opt/pepper/groups.yaml")
 		}
 	}
 	if err != nil {
@@ -906,7 +944,7 @@ func deepMergeMaps(dst, src map[string]any) {
 // loadYAMLFileIntoMap reads a YAML file at path and deep-merges its contents
 // into target, returning true if the file was successfully loaded.
 func loadYAMLFileIntoMap(path string, target map[string]any) bool {
-	data, err := os.ReadFile(path)
+	data, err := masterFileCache.ReadFile(path)
 	if err != nil {
 		return false
 	}
@@ -1176,7 +1214,7 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 		stateNames = []string{strings.TrimSuffix(stateArg, ".pps")}
 	} else {
 		topPath := filepath.Join(cfg.StateTree, "top.pps")
-		if topBytes, err := os.ReadFile(topPath); err == nil {
+		if topBytes, err := masterFileCache.ReadFile(topPath); err == nil {
 			var err error
 			stateNames, err = parseTopPPS(string(topBytes), minionID, groups)
 			if err != nil {
@@ -1213,7 +1251,7 @@ func buildStateSteps(cfg MasterConfig, minionID string, groups []string, minionG
 			return fmt.Errorf("invalid state name %q: %v", stateName, err)
 		}
 
-		rawContent, err := os.ReadFile(ppsPath)
+		rawContent, err := masterFileCache.ReadFile(ppsPath)
 		if err != nil {
 			return fmt.Errorf("failed to read state manifest %s: %v", ppsPath, err)
 		}
@@ -1556,21 +1594,39 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		return
 	}
 
+	var cliWriteMu sync.Mutex
+	writeStreamResponse := func(resp protocol.CommandResponse) {
+		cliWriteMu.Lock()
+		defer cliWriteMu.Unlock()
+		_ = json.NewEncoder(cliConn).Encode(resp)
+	}
+	writeCLIResponses := func(resps []protocol.CommandResponse) {
+		if req.Stream {
+			for _, r := range resps {
+				writeStreamResponse(r)
+			}
+			return
+		}
+		cliWriteMu.Lock()
+		defer cliWriteMu.Unlock()
+		_ = json.NewEncoder(cliConn).Encode(resps)
+	}
+
 	if strings.HasPrefix(req.Function, "key.") {
 		resp := handleKeyCommand(cfg, req)
-		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{resp})
+		writeCLIResponses([]protocol.CommandResponse{resp})
 		return
 	}
 
 	if strings.HasPrefix(req.Function, "manage.") {
 		resp := handleManageCommand(cfg, req)
-		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{resp})
+		writeCLIResponses([]protocol.CommandResponse{resp})
 		return
 	}
 
 	if strings.HasPrefix(req.Function, "jobs.") {
 		resps := handleJobsCommand(cfg, req)
-		_ = json.NewEncoder(cliConn).Encode(resps)
+		writeCLIResponses(resps)
 		return
 	}
 
@@ -1606,7 +1662,7 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 	minionsMutex.Unlock()
 
 	if matchErr != nil {
-		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{{
+		writeCLIResponses([]protocol.CommandResponse{{
 			MinionID: req.Target,
 			Error:    fmt.Sprintf("Invalid target expression: %v", matchErr),
 		}})
@@ -1624,17 +1680,20 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 			MinionID: req.Target,
 			Error:    "No connected minion matches the target",
 		})
-		_ = json.NewEncoder(cliConn).Encode(results)
+		writeCLIResponses(results)
 		return
 	}
 
 	batchSize, err := computeBatchSize(req.Args["batch"], len(targets))
 	if err != nil {
-		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{{
+		writeCLIResponses([]protocol.CommandResponse{{
 			MinionID: "master",
 			Error:    err.Error(),
 		}})
 		return
+	}
+	if cfg.MaxConcurrentTargets > 0 && batchSize > cfg.MaxConcurrentTargets {
+		batchSize = cfg.MaxConcurrentTargets
 	}
 
 	isStateRun := req.Function == "state.apply" || req.Function == "state.highstate"
@@ -1700,6 +1759,9 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 				return protocol.CommandResponse{MinionID: m.ID, Output: "No states matched in top.pps. Nothing to do."}
 			}
 			return protocol.CommandResponse{MinionID: m.ID, Output: formatShowPPS(steps)}
+
+		case "minion.upgrade":
+			return executeMinionUpgrade(cfg, m, req, testMode)
 		}
 
 		if isStateRun {
@@ -1814,7 +1876,13 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 				}
 
 				stepStart := time.Now()
-				resp, err := sendStepAndWait(m, stepReq, 120*time.Second)
+				var resp protocol.CommandResponse
+				var err error
+				if step.Function == "file.managed" && stepArgs["name"] != "" {
+					resp, err = dispatchFileManagedStep(m, stepReq, testMode)
+				} else {
+					resp, err = sendStepAndWait(m, stepReq, 120*time.Second)
+				}
 				elapsed := time.Since(stepStart)
 				if err != nil {
 					stepError = err.Error()
@@ -1878,7 +1946,8 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		}
 	}
 
-	executeAllWaves := func() []protocol.CommandResponse {
+	cmdStart := time.Now()
+	executeAllWaves := func(streamLive bool) []protocol.CommandResponse {
 		var waveResults []protocol.CommandResponse
 		for start := 0; start < len(targets); start += batchSize {
 			end := start + batchSize
@@ -1896,6 +1965,10 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 				go func(m *MinionSession, groups []string) {
 					defer wg.Done()
 					finalResp := runForTarget(m, groups)
+					store.RecordResult(jid, finalResp)
+					if streamLive {
+						writeStreamResponse(finalResp)
+					}
 					resultsMu.Lock()
 					waveResults = append(waveResults, finalResp)
 					resultsMu.Unlock()
@@ -1915,13 +1988,14 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 				errCount++
 			}
 		}
+		metrics.recordCommand(time.Since(cmdStart), errCount)
 		slog.Info("command completed", "jid", jid, "target", req.Target, "function", req.Function, "minions", len(waveResults), "errors", errCount)
 		return waveResults
 	}
 
 	if asyncMode {
-		go executeAllWaves()
-		_ = json.NewEncoder(cliConn).Encode([]protocol.CommandResponse{{
+		go executeAllWaves(false)
+		writeCLIResponses([]protocol.CommandResponse{{
 			MinionID: "master",
 			Output: fmt.Sprintf("Executed command asynchronously with Job ID: %s\nTargeted minions: %s\nRun 'pepper jobs lookup %s' to view results.",
 				jid, strings.Join(targetIDs, ", "), jid),
@@ -1929,7 +2003,12 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		return
 	}
 
-	results = executeAllWaves()
+	if req.Stream {
+		_ = executeAllWaves(true)
+		return
+	}
+
+	results = executeAllWaves(false)
 	_ = json.NewEncoder(cliConn).Encode(results)
 }
 
@@ -2119,6 +2198,7 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	}
 	connectedMinions[minionID] = session
 	minionsMutex.Unlock()
+	metrics.connectsTotal.Add(1)
 
 	groups := resolveGroupsForMinion(cfg, minionID)
 	slog.Info("minion connected via mTLS 1.3", "minion_id", minionID, "groups", groups, "remote", remoteAddr)
@@ -2127,6 +2207,7 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 	if cfg.HeartbeatSeconds > 0 {
 		go startSessionHeartbeat(session, time.Duration(cfg.HeartbeatSeconds)*time.Second, stopHeartbeat)
 	}
+	maybeScheduleAutoUpgrade(cfg, session)
 
 	defer func() {
 		close(stopHeartbeat)
@@ -2135,6 +2216,7 @@ func handleMinionConnection(conn net.Conn, cfg MasterConfig) {
 			delete(connectedMinions, minionID)
 		}
 		minionsMutex.Unlock()
+		metrics.disconnectsTotal.Add(1)
 		session.closePending()
 		close(session.RespChan)
 		_ = conn.Close()
@@ -2189,15 +2271,21 @@ func startSessionHeartbeat(m *MinionSession, interval time.Duration, stopCh <-ch
 // applying sensible defaults for any omitted fields.
 func loadMasterConfig(path string) (MasterConfig, error) {
 	cfg := MasterConfig{
-		MasterHost:       "0.0.0.0",
-		MasterPort:       9000,
-		EnrollPort:       9001,
-		CertDir:          "/opt/pepper/certs",
-		StateTree:        "/opt/pepper/states",
-		PillarRoots:      "/opt/pepper/pillars",
-		SocketPath:       defaultSocketPath,
-		JobsDir:          jobs.DefaultJobsDir,
-		HeartbeatSeconds: 30,
+		MasterHost:            "0.0.0.0",
+		MasterPort:            9000,
+		EnrollPort:            9001,
+		CertDir:               "/opt/pepper/certs",
+		StateTree:             "/opt/pepper/states",
+		PillarRoots:           "/opt/pepper/pillars",
+		SocketPath:            defaultSocketPath,
+		JobsDir:               jobs.DefaultJobsDir,
+		JobsRetention:         jobs.DefaultMaxStoredJobs,
+		HeartbeatSeconds:      30,
+		MaxPendingCSRs:        defaultMaxPendingCSRs,
+		MaxConcurrentTargets:  0,
+		ReleasesDir:           defaultReleasesDir,
+		AutoUpgradeMinions:    false,
+		MaxConcurrentUpgrades: 5,
 	}
 
 	data, err := os.ReadFile(path)
@@ -2458,8 +2546,12 @@ func handleEnrollmentHTTP(w http.ResponseWriter, r *http.Request, cfg MasterConf
 					pendingCount++
 				}
 			}
-			if pendingCount >= maxPendingCSRs {
-				slog.Warn("pending CSR queue full; rejecting new CSR", "minion_id", minionID, "max_pending", maxPendingCSRs)
+			maxPending := cfg.MaxPendingCSRs
+			if maxPending <= 0 {
+				maxPending = defaultMaxPendingCSRs
+			}
+			if pendingCount >= maxPending {
+				slog.Warn("pending CSR queue full; rejecting new CSR", "minion_id", minionID, "max_pending", maxPending)
 				http.Error(w, "pending CSR queue is full", http.StatusTooManyRequests)
 				return
 			}

@@ -44,7 +44,7 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.4.0"
+var Version = "1.5.0"
 
 // printHelp prints usage instructions, supported flags, and example invocations.
 func printHelp() {

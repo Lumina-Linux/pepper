@@ -1,5 +1,5 @@
 # ==============================================================================
-# Pepper Master Configuration (v1.4.0)
+# Pepper Master Configuration (v1.5.0)
 # Copy this file to /opt/pepper/pepper-master.yaml (or keep it next to the binary)
 # ==============================================================================
 
@@ -38,10 +38,46 @@ enroll_tls: false
 # Default: "/run/pepper/pepper.sock" (created with 0700 dir / 0600 socket)
 socket_path: "/run/pepper/pepper.sock"
 
-# Directory where the Master persists job execution history for `pepper jobs list`
-# and `pepper jobs lookup <jid>` (used by both synchronous and `--async` runs).
+# Directory where the Master persists per-minion job execution history
+# (<jobs_dir>/<jid>/meta.json + <minion_id>.json) for `pepper jobs list` and
+# `pepper jobs lookup <jid>` (used by both synchronous and `--async` runs).
 # Default: "/var/cache/pepper/jobs"
 jobs_dir: "/var/cache/pepper/jobs"
+
+# Maximum number of historical jobs retained in jobs_dir before pruning oldest entries.
+# Default: 200
+jobs_retention: 200
+
+# Maximum number of unapproved CSR files allowed in <cert_dir>/pending/.
+# Increase this if you provision large clusters concurrently (e.g. Terraform/cloud-init).
+# Default: 100
+max_pending_csrs: 100
+
+# Optional global concurrency ceiling on simultaneous minion executions when
+# `--batch` is omitted or larger than this value (0 = unlimited).
+# Recommended for 500+ node fleets (e.g. 100 or 200).
+# Default: 0
+max_concurrent_targets: 0
+
+# Optional HTTP address for the built-in Prometheus `/metrics` endpoint
+# (stdlib only, disabled when empty). Example: "127.0.0.1:9105"
+metrics_addr: ""
+
+# Directory containing staged minion release binaries for `minion.upgrade`,
+# organized as <releases_dir>/<version>/pepper-minion-<os>-<arch>
+# (and optional pepper-call-<os>-<arch>).
+# Default: "/var/lib/pepper/releases"
+releases_dir: "/var/lib/pepper/releases"
+
+# Optional automatic upgrade policy: when true, minions that connect with a
+# `pepper_version` grain differing from the Master's version are queued for
+# background self-upgrade (requires `allow_self_upgrade: true` on each minion).
+# Default: false
+auto_upgrade_minions: false
+
+# Maximum number of concurrent background auto-upgrades when `auto_upgrade_minions` is true.
+# Default: 5
+max_concurrent_upgrades: 5
 
 # Interval (in seconds) for application-level mTLS heartbeats to idle minions.
 # Detects silently dropped NAT/firewall connections promptly for `manage.status`.

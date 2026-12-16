@@ -29,6 +29,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -52,7 +53,53 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.4.0"
+var Version = "1.5.0"
+
+const (
+	reconnectBaseDelay  = 2 * time.Second
+	reconnectMaxDelay   = 60 * time.Second
+	reconnectJitterFrac = 0.30
+	stableSessionWindow = 10 * time.Second
+)
+
+// computeReconnectDelay calculates an exponential backoff delay starting at 2s,
+// doubling per attempt up to 60s, and applying ±30% jitter scaled by jitterUnit in [-1, 1].
+func computeReconnectDelay(attempt int, jitterUnit float64) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	delay := reconnectBaseDelay
+	for i := 0; i < attempt && delay < reconnectMaxDelay; i++ {
+		delay *= 2
+		if delay > reconnectMaxDelay {
+			delay = reconnectMaxDelay
+			break
+		}
+	}
+	if jitterUnit < -1 {
+		jitterUnit = -1
+	} else if jitterUnit > 1 {
+		jitterUnit = 1
+	}
+	jittered := float64(delay) * (1.0 + jitterUnit*reconnectJitterFrac)
+	if jittered < float64(time.Second) {
+		return time.Second
+	}
+	return time.Duration(jittered)
+}
+
+// nextReconnectDelay returns a jittered exponential backoff delay using crypto/rand
+// so fleet-wide restarts do not synchronize TLS handshakes (thundering herd).
+func nextReconnectDelay(attempt int) time.Duration {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return computeReconnectDelay(attempt, 0)
+	}
+	u := binary.LittleEndian.Uint64(b[:])
+	// Map uint64 uniformly to [-1.0, 1.0].
+	unit := (float64(u)/float64(^uint64(0)))*2.0 - 1.0
+	return computeReconnectDelay(attempt, unit)
+}
 
 // main loads minion configuration, initializes logging, and runs the reconnect loop
 // (certificate enrollment + mTLS daemon) until interrupted by SIGINT or SIGTERM.
@@ -82,10 +129,13 @@ func main() {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
+		attempt := 0
 		for {
 			if err := ensureCertificates(cfg); err != nil {
-				slog.Warn("certificate enrollment pending or failed; retrying in 5s", "err", err)
-				time.Sleep(5 * time.Second)
+				delay := nextReconnectDelay(attempt)
+				slog.Warn("certificate enrollment pending or failed; retrying", "retry_in", delay.Round(100*time.Millisecond), "attempt", attempt+1, "err", err)
+				attempt++
+				time.Sleep(delay)
 				continue
 			}
 
@@ -97,11 +147,17 @@ func main() {
 				}
 			}
 
+			sessionStart := time.Now()
 			err := startMinionDaemon(cfg)
-			if err != nil {
-				slog.Warn("connection lost with master; retrying in 5s", "err", err)
+			if time.Since(sessionStart) >= stableSessionWindow {
+				attempt = 0
 			}
-			time.Sleep(5 * time.Second)
+			delay := nextReconnectDelay(attempt)
+			if err != nil {
+				slog.Warn("connection lost with master; retrying", "retry_in", delay.Round(100*time.Millisecond), "attempt", attempt+1, "err", err)
+			}
+			attempt++
+			time.Sleep(delay)
 		}
 	}()
 
@@ -531,6 +587,16 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 					MinionID:  cfg.MinionID,
 					Output:    "pong",
 				})
+				return
+			}
+
+			if strings.HasPrefix(r.Function, "__pepper.upgrade_") {
+				resp, postSend := minionUpgrader.handleUpgradeRequest(cfg.MinionID, cfg.AllowSelfUpgrade, Version, r)
+				resp.RequestID = r.RequestID
+				sendResponse(resp)
+				if postSend != nil {
+					postSend()
+				}
 				return
 			}
 

@@ -10,20 +10,23 @@ WorkingDirectory=/opt/pepper
 ExecStart=/usr/local/bin/pepper-master
 Restart=on-failure
 RestartSec=5s
+LimitNOFILE=65536
 
-# Creates /run/pepper, /var/log/pepper, and /var/cache/pepper
+# Creates /run/pepper, /var/log/pepper, /var/cache/pepper, and /var/lib/pepper
 RuntimeDirectory=pepper
 RuntimeDirectoryMode=0700
 LogsDirectory=pepper
 LogsDirectoryMode=0750
 CacheDirectory=pepper
 CacheDirectoryMode=0750
+StateDirectory=pepper
+StateDirectoryMode=0750
 
 # Basic service hardening
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/pepper /run/pepper /var/log/pepper /var/cache/pepper
+ReadWritePaths=/opt/pepper /run/pepper /var/log/pepper /var/cache/pepper /var/lib/pepper
 
 [Install]
 WantedBy=multi-user.target

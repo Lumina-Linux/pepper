@@ -1,5 +1,5 @@
 # ==============================================================================
-# Pepper Minion & pepper-call Configuration (v1.4.0)
+# Pepper Minion & pepper-call Configuration (v1.5.0)
 # Copy this file to /opt/pepper/pepper-minion.yaml (or keep it next to the binary)
 # Both `pepper-minion` and `pepper-call` read this file.
 # ==============================================================================
@@ -21,7 +21,8 @@ enroll_url: "http://pepper-master.example.com:9001/enroll"
 
 # Optional shared secret for zero-touch auto-enrollment.
 # - Leave empty ("") to use manual approval: the minion will submit its CSR and
-#   retry every 5 seconds until an admin runs `pepper key accept <minion_id>`.
+#   retry with exponential backoff + jitter (2s -> 60s) until an admin runs
+#   `pepper key accept <minion_id>`.
 # - Set this to match the Master's `enroll_token` to enroll immediately.
 enroll_token: ""
 
@@ -48,6 +49,13 @@ cert_dir: "/opt/pepper/certs"
 # between `pepper-minion` and `pepper-call` (used by `queue=True` / `--queue`).
 # Default: "/run/pepper/state.lock" (falls back to OS temp dir if not writable)
 # state_lock_path: "/run/pepper/state.lock"
+
+# Opt-in security gate for Master-driven binary self-upgrades (`minion.upgrade`).
+# When true, the Master can push verified (SHA256 + `--version` smoke-tested)
+# binary upgrades over mTLS 1.3 and atomically replace `pepper-minion` (and
+# companion `pepper-call` if staged), saving the previous binary as `.prev`.
+# Default: false
+allow_self_upgrade: false
 
 # Optional log file path (appended alongside stdout).
 # Leave empty ("") for stdout-only logging (e.g. systemd/journalctl).

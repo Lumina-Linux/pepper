@@ -21,15 +21,20 @@ package main
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,5 +168,166 @@ func TestCertNeedsRenewal(t *testing.T) {
 	needs, _, err = certNeedsRenewal(freshPath, 30*24*time.Hour)
 	if err != nil || needs {
 		t.Fatalf("expected cert expiring in 300d NOT to need renewal, got needs=%v err=%v", needs, err)
+	}
+}
+
+func TestComputeReconnectDelayBackoffAndJitter(t *testing.T) {
+	// Zero jitter verifies exact exponential curve 2s -> 4s -> 8s -> 16s -> 32s -> 60s cap.
+	expected := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		32 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	}
+	for i, want := range expected {
+		if got := computeReconnectDelay(i, 0); got != want {
+			t.Fatalf("attempt %d: expected %v, got %v", i, want, got)
+		}
+	}
+
+	// ±30% jitter bounds at attempt 5 (60s base -> 42s..78s).
+	if got := computeReconnectDelay(5, -1.0); got != 42*time.Second {
+		t.Fatalf("expected 42s at -1 jitter, got %v", got)
+	}
+	if got := computeReconnectDelay(5, 1.0); got != 78*time.Second {
+		t.Fatalf("expected 78s at +1 jitter, got %v", got)
+	}
+
+	// Random delay helper stays within [1.4s, 2.6s] for attempt 0.
+	for i := 0; i < 20; i++ {
+		d := nextReconnectDelay(0)
+		if d < 1400*time.Millisecond || d > 2600*time.Millisecond {
+			t.Fatalf("nextReconnectDelay(0) out of ±30%% jitter bounds: %v", d)
+		}
+	}
+}
+
+func TestMinionUpgradeManager(t *testing.T) {
+	dir := t.TempDir()
+	fakeExe := filepath.Join(dir, "pepper-minion")
+	if err := os.WriteFile(fakeExe, []byte("old-binary-v1.4.0"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := make(chan string, 1)
+	smokeErr := error(nil)
+	um := &upgradeManager{
+		sessions: make(map[string]*stagedBinaryUpgrade),
+		resolveExe: func() (string, error) {
+			return fakeExe, nil
+		},
+		restartFn: func(exePath string) {
+			restarted <- exePath
+		},
+		smokeTest: func(tmpPath, binaryName, targetVersion string) error {
+			return smokeErr
+		},
+	}
+
+	// 1. Disabled by default (allow_self_upgrade=false)
+	resp, _ := um.handleUpgradeRequest("web-01", false, "1.4.0", protocol.CommandRequest{Function: "__pepper.upgrade_check"})
+	if resp.Error == "" || !strings.Contains(resp.Error, "disabled") {
+		t.Fatalf("expected self-upgrade disabled error, got: %+v", resp)
+	}
+
+	// 2. Ready check succeeds when allow_self_upgrade=true
+	resp, _ = um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{Function: "__pepper.upgrade_check"})
+	if resp.Error != "" || !strings.HasPrefix(resp.Output, "READY|1.4.0|") {
+		t.Fatalf("expected READY response, got: %+v", resp)
+	}
+
+	// 3. Reject SHA256 mismatch and leave original binary untouched
+	payload := []byte("new-binary-v1.5.0-chunk1-chunk2")
+	sum := sha256.Sum256(payload)
+	validSHA := hex.EncodeToString(sum[:])
+
+	badBegin, _ := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_begin",
+		Args:     map[string]string{"binary": "pepper-minion", "target_version": "1.5.0", "sha256": strings.Repeat("0", 64)},
+	})
+	if badBegin.Error != "" {
+		t.Fatalf("begin failed: %+v", badBegin)
+	}
+	_, _ = um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_chunk",
+		Args:     map[string]string{"transfer_id": badBegin.Output, "index": "0", "data": base64.StdEncoding.EncodeToString(payload)},
+	})
+	badCommit, _ := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_commit",
+		Args:     map[string]string{"transfer_id": badBegin.Output},
+	})
+	if !strings.Contains(badCommit.Error, "SHA256 mismatch") {
+		t.Fatalf("expected SHA256 mismatch error, got: %+v", badCommit)
+	}
+
+	// 4. Reject smoke-test failure without replacing live binary
+	smokeErr = fmt.Errorf("exec format error")
+	smokeBegin, _ := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_begin",
+		Args:     map[string]string{"binary": "pepper-minion", "target_version": "1.5.0", "sha256": validSHA},
+	})
+	_, _ = um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_chunk",
+		Args:     map[string]string{"transfer_id": smokeBegin.Output, "index": "0", "data": base64.StdEncoding.EncodeToString(payload)},
+	})
+	smokeCommit, _ := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_commit",
+		Args:     map[string]string{"transfer_id": smokeBegin.Output},
+	})
+	if !strings.Contains(smokeCommit.Error, "smoke test failed") {
+		t.Fatalf("expected smoke test failure, got: %+v", smokeCommit)
+	}
+	curBytes, _ := os.ReadFile(fakeExe)
+	if string(curBytes) != "old-binary-v1.4.0" {
+		t.Fatalf("live binary was modified despite smoke test failure: %q", string(curBytes))
+	}
+
+	// 5. Successful multi-chunk upgrade with .prev backup and restart callback
+	smokeErr = nil
+	okBegin, _ := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_begin",
+		Args:     map[string]string{"binary": "pepper-minion", "target_version": "1.5.0", "sha256": validSHA},
+	})
+	mid := len(payload) / 2
+	for i, part := range [][]byte{payload[:mid], payload[mid:]} {
+		chResp, _ := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+			Function: "__pepper.upgrade_chunk",
+			Args:     map[string]string{"transfer_id": okBegin.Output, "index": fmt.Sprintf("%d", i), "data": base64.StdEncoding.EncodeToString(part)},
+		})
+		if chResp.Error != "" {
+			t.Fatalf("chunk %d failed: %+v", i, chResp)
+		}
+	}
+	okCommit, postSend := um.handleUpgradeRequest("web-01", true, "1.4.0", protocol.CommandRequest{
+		Function: "__pepper.upgrade_commit",
+		Args:     map[string]string{"transfer_id": okBegin.Output},
+	})
+	if okCommit.Error != "" || okCommit.Changes["pepper-minion"] != "v1.4.0 -> v1.5.0" {
+		t.Fatalf("expected clean upgrade commit, got: %+v", okCommit)
+	}
+	if postSend == nil {
+		t.Fatal("expected postSend restart callback for pepper-minion upgrade")
+	}
+	postSend()
+
+	select {
+	case p := <-restarted:
+		if p != fakeExe {
+			t.Fatalf("expected restart for %s, got %s", fakeExe, p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for restart callback")
+	}
+
+	newBytes, _ := os.ReadFile(fakeExe)
+	if string(newBytes) != string(payload) {
+		t.Fatalf("upgraded binary content mismatch: got %q", string(newBytes))
+	}
+	prevBytes, err := os.ReadFile(fakeExe + ".prev")
+	if err != nil || string(prevBytes) != "old-binary-v1.4.0" {
+		t.Fatalf("expected .prev backup with old content, got err=%v data=%q", err, string(prevBytes))
 	}
 }

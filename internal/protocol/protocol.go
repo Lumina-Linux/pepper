@@ -32,6 +32,7 @@ type CommandRequest struct {
 	Function  string            `json:"function"`
 	Arg       string            `json:"arg,omitempty"`
 	Args      map[string]string `json:"args,omitempty"`
+	Stream    bool              `json:"stream,omitempty"`
 }
 
 // CommandResponse is the wire payload returned from Minion -> Master -> CLI.

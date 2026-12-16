@@ -19,9 +19,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"pepper/internal/protocol"
 )
 
 func TestResolveSocketPath(t *testing.T) {
@@ -67,5 +72,50 @@ func TestParseCommandArgs(t *testing.T) {
 	argLit, optsLit, noColorLit, outFmtLit := parseCommandArgs([]string{"--", "mycmd", "--queue", "--test", "--async", "--batch", "2", "--out", "json", "--no-color"})
 	if argLit != "mycmd --queue --test --async --batch 2 --out json --no-color" || len(optsLit) != 0 || noColorLit || outFmtLit != "text" {
 		t.Fatalf("literal args after -- should not be parsed as flags: arg=%q opts=%v noColor=%v out=%q", argLit, optsLit, noColorLit, outFmtLit)
+	}
+}
+
+func TestConsumeCLIResponsesStreamingAndLegacy(t *testing.T) {
+	// 1. NDJSON stream in text mode
+	ndjsonInput := "{\"minion_id\":\"web-01\",\"output\":\"True\"}\n{\"minion_id\":\"web-02\",\"error\":\"failed\"}\n"
+	var out bytes.Buffer
+	hadErr, err := consumeCLIResponses(strings.NewReader(ndjsonInput), "text", true, &out)
+	if err != nil {
+		t.Fatalf("unexpected NDJSON text error: %v", err)
+	}
+	if !hadErr {
+		t.Fatal("expected hadErr=true when a streamed response contains an error")
+	}
+	if !strings.Contains(out.String(), "web-01:") || !strings.Contains(out.String(), "web-02:") {
+		t.Fatalf("expected both minions rendered, got: %s", out.String())
+	}
+
+	// 2. NDJSON stream collected into pretty JSON array (--out json)
+	out.Reset()
+	hadErr, err = consumeCLIResponses(strings.NewReader(ndjsonInput), "json", true, &out)
+	if err != nil || !hadErr {
+		t.Fatalf("unexpected JSON mode result: hadErr=%v err=%v", hadErr, err)
+	}
+	var parsed []protocol.CommandResponse
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil || len(parsed) != 2 {
+		t.Fatalf("expected valid 2-element JSON array, got err=%v raw=%s", err, out.String())
+	}
+
+	// 3. NDJSON stream passthrough (--out ndjson)
+	out.Reset()
+	hadErr, err = consumeCLIResponses(strings.NewReader("{\"minion_id\":\"web-01\",\"output\":\"True\"}\n"), "ndjson", true, &out)
+	if err != nil || hadErr {
+		t.Fatalf("unexpected ndjson mode result: hadErr=%v err=%v", hadErr, err)
+	}
+	if !strings.Contains(out.String(), `"minion_id":"web-01"`) {
+		t.Fatalf("unexpected ndjson output: %s", out.String())
+	}
+
+	// 4. Legacy v1.4 JSON array backward compatibility
+	legacyInput := `[{"minion_id":"legacy-01","output":"True"}]`
+	out.Reset()
+	hadErr, err = consumeCLIResponses(strings.NewReader(legacyInput), "text", true, &out)
+	if err != nil || hadErr || !strings.Contains(out.String(), "legacy-01:") {
+		t.Fatalf("legacy array compatibility failed: hadErr=%v err=%v out=%s", hadErr, err, out.String())
 	}
 }

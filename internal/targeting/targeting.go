@@ -109,6 +109,8 @@ func tokenize(expr string) ([]string, error) {
 	return tokens, nil
 }
 
+// parser evaluates tokenized compound targeting expressions (and/or/not/parentheses)
+// against a single MinionView using recursive descent.
 type parser struct {
 	tokens []string
 	pos    int

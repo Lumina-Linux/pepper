@@ -14,5 +14,9 @@ RestartSec=5s
 LogsDirectory=pepper
 LogsDirectoryMode=0750
 
+# Note: If you add ProtectSystem=strict hardening AND enable
+# `allow_self_upgrade: true` in pepper-minion.yaml, grant write access to the
+# directory containing the minion binary (e.g. ReadWritePaths=/usr/local/bin).
+
 [Install]
 WantedBy=multi-user.target
