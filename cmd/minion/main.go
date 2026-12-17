@@ -23,8 +23,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto"
+	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -53,7 +54,7 @@ import (
 	"pepper/internal/statelock"
 )
 
-var Version = "1.5.0"
+var Version = "1.5.1"
 
 const (
 	reconnectBaseDelay  = 2 * time.Second
@@ -125,6 +126,11 @@ func main() {
 
 	slog.Info("starting pepper-minion", "version", Version, "minion_id", cfg.MinionID)
 
+	confirmUpgrade := func() {}
+	if exePath, exeErr := resolveCurrentExecutable(); exeErr == nil {
+		confirmUpgrade = startUpgradeRollbackWatchdog(exePath, upgradeRollbackTimeout, restartSelf)
+	}
+
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
@@ -148,7 +154,7 @@ func main() {
 			}
 
 			sessionStart := time.Now()
-			err := startMinionDaemon(cfg)
+			err := startMinionDaemon(cfg, confirmUpgrade)
 			if time.Since(sessionStart) >= stableSessionWindow {
 				attempt = 0
 			}
@@ -165,9 +171,10 @@ func main() {
 	slog.Info("shutting down pepper-minion gracefully")
 }
 
-// loadOrCreatePrivateKey loads an existing PEM-encoded RSA private key from keyPath,
-// or generates and saves a new 2048-bit RSA key if the file does not exist.
-func loadOrCreatePrivateKey(keyPath string) (*rsa.PrivateKey, error) {
+// loadOrCreatePrivateKey loads an existing PEM-encoded private key (Ed25519, ECDSA,
+// or legacy RSA) from keyPath, or generates and saves a new Ed25519 key in PKCS#8
+// PEM format if the file does not exist.
+func loadOrCreatePrivateKey(keyPath string) (crypto.Signer, error) {
 	if _, err := os.Stat(keyPath); err == nil {
 		keyBytes, err := os.ReadFile(keyPath)
 		if err != nil {
@@ -177,22 +184,34 @@ func loadOrCreatePrivateKey(keyPath string) (*rsa.PrivateKey, error) {
 		if block == nil {
 			return nil, fmt.Errorf("existing private key %s contains invalid PEM; refusing to overwrite", keyPath)
 		}
-		priv, err := x509.ParsePKCS1PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse existing private key %s: %w", keyPath, err)
+		if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+			if signer, ok := key.(crypto.Signer); ok {
+				return signer, nil
+			}
+			return nil, fmt.Errorf("existing PKCS#8 key %s does not implement crypto.Signer", keyPath)
 		}
-		return priv, nil
+		if rsaKey, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+			return rsaKey, nil
+		}
+		if ecKey, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+			return ecKey, nil
+		}
+		return nil, fmt.Errorf("failed to parse existing private key %s (unsupported format)", keyPath)
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
 
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	_, privKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(privKey)
 	if err != nil {
 		return nil, err
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
+		Type:  "PRIVATE KEY",
+		Bytes: der,
 	})
 	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
 		return nil, err
@@ -377,9 +396,9 @@ func renewClientCertificate(cfg config.MinionConfig) error {
 		return fmt.Errorf("failed to parse ca.crt for renewal")
 	}
 
-	newKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	_, newKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return fmt.Errorf("failed to generate renewal private key: %w", err)
+		return fmt.Errorf("failed to generate renewal Ed25519 private key: %w", err)
 	}
 	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
 		Subject: pkix.Name{CommonName: cfg.MinionID},
@@ -425,9 +444,13 @@ func renewClientCertificate(cfg config.MinionConfig) error {
 		return fmt.Errorf("renewed certificate verification failed: %w", err)
 	}
 
+	newKeyDER, err := x509.MarshalPKCS8PrivateKey(newKey)
+	if err != nil {
+		return fmt.Errorf("failed to marshal renewed private key: %w", err)
+	}
 	newKeyPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(newKey),
+		Type:  "PRIVATE KEY",
+		Bytes: newKeyDER,
 	})
 
 	// Write temp files and atomically swap key & cert into place.
@@ -455,8 +478,9 @@ func renewClientCertificate(cfg config.MinionConfig) error {
 }
 
 // startMinionDaemon connects to pepper-master over mTLS 1.3, registers the minion
-// with its host grains, and loops to execute incoming CommandRequest payloads.
-func startMinionDaemon(cfg config.MinionConfig) error {
+// with its host grains, invokes onRegistered once the tunnel is established, and
+// loops to execute incoming CommandRequest payloads.
+func startMinionDaemon(cfg config.MinionConfig, onRegistered func()) error {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(cfg.CertDir, "client.crt"),
 		filepath.Join(cfg.CertDir, "client.key"),
@@ -509,6 +533,9 @@ func startMinionDaemon(cfg config.MinionConfig) error {
 	regPayload := fmt.Sprintf("REGISTER:%s|%s|%s\n", cfg.MinionID, strings.Join(cfg.Groups, ","), grainsB64)
 	if _, err := conn.Write([]byte(regPayload)); err != nil {
 		return fmt.Errorf("error sending registration: %v", err)
+	}
+	if onRegistered != nil {
+		onRegistered()
 	}
 
 	stopRenewCheck := make(chan struct{})

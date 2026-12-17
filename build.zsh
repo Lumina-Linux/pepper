@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-VERSION="${1:-1.5.0}"
+VERSION="${1:-1.5.1}"
 OUT="dist"
 LDFLAGS="-s -w -X main.Version=${VERSION}"
 

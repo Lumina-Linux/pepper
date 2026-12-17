@@ -22,6 +22,12 @@ This document tracks planned enhancements for scaling Pepper from small/medium f
   - Raise `LimitNOFILE=65536` in `contrib/systemd/pepper-master.service`.
   - Add an optional lightweight `/metrics` endpoint (Prometheus text format, stdlib only) exposing connected minions, reconnect rate, active jobs, command latency, and certificates nearing expiry.
 
+## v1.5.1 — Cryptographic Modernization, Automatic Upgrade Rollback & Scale Benchmarks
+
+- [x] **Ed25519 PKI by Default (Backward-Compatible):** Generate Ed25519 keys (PKCS#8) by default for Master Root CA, `server.key`, `client.key`, and mTLS auto-renewals, while continuing to load and sign legacy RSA 2048+/4096 and ECDSA P-256+ keys transparently.
+- [x] **Automatic Post-Upgrade Rollback Watchdog:** Persist a `.upgrade-pending` sentinel before replacing `pepper-minion`; if the newly launched binary fails to complete mTLS 1.3 registration with the Master within 60 seconds (or crashes 3 consecutive times on startup), automatically restore `.prev` and restart.
+- [x] **Reproducible 1,000-Minion mTLS 1.3 Scale Benchmark:** Include an opt-in Go benchmark (`PEPPER_SCALE_BENCH=1 go test -v -run TestScaleBenchmark ./cmd/master`) publishing real memory, goroutine, handshake, and NDJSON-streamed `test.ping` numbers.
+
 ## v2.0 — High Availability & Multi-Region Topology (3,000 – 20,000+ Nodes)
 
 - [ ] **Native Multi-Master Support in `pepper-minion`:** Allow `masters: [master1:4505, master2:4505]` in `pepper-minion.yaml`, launching one independent mTLS 1.3 daemon goroutine per master. Because Pepper uses standard X.509 PKI, any master sharing the same CA and Git-synced state/pillar trees can authenticate and manage minions without proprietary key-sync protocols.

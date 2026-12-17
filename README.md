@@ -24,13 +24,13 @@ Pepper maintains a clean, symmetric 4-binary design with a single external depen
 
 ## Security Model
 
-* **mTLS 1.3 Everywhere:** All Master-Minion traffic is mutually authenticated using an auto-generated Root CA. Minion identity is always derived from the signed certificate `CN`, never from self-reported text.
+* **mTLS 1.3 with Ed25519 PKI:** All Master-Minion traffic is mutually authenticated using an auto-generated **Ed25519** Root CA (legacy RSA 2048+/4096 and ECDSA P-256+ keys remain fully supported for seamless upgrades). Minion identity is always derived from the signed certificate `CN`, never from self-reported text.
 * **Exact Certificate Verification, Live Revocation & Auto-Renewal:** Every mTLS connection checks an exact byte-for-byte match against `accepted/<minion_id>.crt`, and `pepper key reject <minion_id>` immediately terminates active sessions. Client and server certificates automatically renew over mTLS 1.3 (`RENEW_CERT`) within 30 days of expiration with zero manual intervention.
-* **Private Keys Never Leave the Node:** Minions generate their own 2048-bit RSA private key locally (`client.key`) and submit a **Certificate Signing Request (CSR)** to the Master.
+* **Private Keys Never Leave the Node:** Minions generate their own **Ed25519** private key locally (`client.key`, PKCS#8) and submit a **Certificate Signing Request (CSR)** to the Master.
 * **Master-Authoritative Nodegroups:** Group membership (for `@group` targeting, `top.pps`, and group Pillars) is defined on the Master in `groups.yaml` (or `nodegroups:` in `pepper-master.yaml`), hot-reloaded on every request. Compromised minions cannot self-assign into other groups.
 * **Hybrid Enrollment & `master_finger` Pinning:**
-  * *Manual Approval (Default):* Leave `enroll_token` empty. Incoming CSRs are signature-validated, rate-limited, and queued in `pending/` until approved with `pepper key accept <minion_id>`. Run `pepper key finger` on the Master and set `master_finger` in `pepper-minion.yaml` to pin the Master Root CA's SHA-256 fingerprint (prevents MITM even over HTTP).
-  * *Zero-Touch Auto-Enrollment:* Set a shared `enroll_token` on Master and Minions, and enable `enroll_tls: true` on the Master (`https://` in `enroll_url`) to encrypt the token in transit.
+  * *Manual Approval (Default):* Leave `enroll_token` empty. Incoming CSRs are signature-validated, rate-limited, and queued in `pending/` until approved with `pepper key accept <minion_id>`. Run `pepper key finger` on the Master and set `master_finger` in `pepper-minion.yaml` to pin the Master Root CA's SHA-256 fingerprint (**prevents CA spoofing** even over plain HTTP; enable `enroll_tls: true` on untrusted networks to also encrypt CSR metadata in transit).
+  * *Zero-Touch Auto-Enrollment:* Set a shared `enroll_token` on Master and Minions, and enable `enroll_tls: true` on the Master (`https://` in `enroll_url`) to encrypt the token and CSR metadata in transit.
 * **Hardened Local Control Socket:** Created at `/run/pepper/pepper.sock` (`0700` directory, `0600` socket) by default; customizable via `socket_path` in `pepper-master.yaml` or `PEPPER_SOCKET`.
 
 ## Building & Testing
@@ -87,20 +87,20 @@ sudo systemctl daemon-reload && sudo systemctl enable --now pepper-minion
 
 1. Copy `cmd/master/pepper-master.yaml.example` to `/opt/pepper/pepper-master.yaml` and configure `cert_sans` with your Master's hostname/IP.
 2. Copy `cmd/master/groups.yaml.example` to `/opt/pepper/groups.yaml` and define your nodegroups (exact IDs or globs like `"web-*"`).
-3. Start `pepper-master` (auto-initializes Root CA and server certificate) and print the CA fingerprint:
+3. Start `pepper-master` (auto-initializes an Ed25519 Root CA and server certificate) and print the CA fingerprint:
 
-```bash
-pepper key finger
-```
+   ```bash
+   pepper key finger
+   ```
 
 4. Copy `cmd/minion/pepper-minion.yaml.example` to `/opt/pepper/pepper-minion.yaml` on each target node, optionally paste the `master.ca` SHA-256 into `master_finger`, and start `pepper-minion`.
 5. Approve pending nodes on the Master (if using manual approval):
 
-```bash
-pepper key list
-pepper key finger
-pepper key accept web-01
-```
+   ```bash
+   pepper key list
+   pepper key finger
+   pepper key accept web-01
+   ```
 
 ## Common Commands
 
@@ -158,16 +158,16 @@ pepper-call state.apply highstate --out json
 * `pillar.items` / `pillar.get` & `state.show_pps` — inspect Master-merged Pillars and preview compiled `.pps` execution plans before applying
 * `manage.status` / `manage.up` / `manage.down` — see which accepted minions are currently connected vs offline
 * `pkg.installed` / `pkg.removed` / `pkg.latest` — `apt`, `pacman`, `dnf`, `apk` (supports single `name` or bulk `pkgs` lists)
-* `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, binary file support, SHA-256 pre-check (skips transferring unchanged files), automatic 256 KiB chunked streaming for large files, and colorized unified diffs (set `show_changes: "false"` to suppress diffs for secrets)
+* `file.managed` — atomic writes with mode/owner (`user`/`group`), Go `text/template` rendering from YAML Pillars, binary file support, SHA-256 pre-check (skips transferring unchanged files), automatic 256 KiB chunked streaming for large files, and colorized unified diffs (set `show_changes: false` to suppress diffs for secrets)
 * `file.directory` / `file.absent` / `file.symlink` — idempotent directory, cleanup, and symlink management
 * `service.running` / `service.dead` — `systemd` active + enabled checks, with single or multi-file `watch` triggers for automatic `reload-or-restart`
 * `user.present` / `user.absent` & `ssh_auth.present` / `ssh_auth.absent` — system user management and idempotent `authorized_keys` handling
 * `cron.present` / `cron.absent` — marker-tracked per-user crontab entries (`minute`, `hour`, `daymonth`, `month`, `dayweek`, or `schedule`)
 * `cmd.run` — command execution with idempotency guards (`creates`, `unless`, `onlyif`), `cwd`, and `--test` support
-* **State composition & dependencies:** `.pps` manifests support top-level `include:` (with deduplication and cycle detection), `require:` (skips dependents if a prerequisite fails), `onchanges:` (runs steps like `cmd.run` only when referenced states/files changed), and `watch:` (reloads `service.running`).
+* **State composition & dependencies:** `.pps` manifests support top-level `include:` (with deduplication and cycle detection), `require:` (skips dependents if a prerequisite fails), `onchanges:` (runs steps like `cmd.run` only when referenced prerequisites changed), and `watch:` (reloads `service.running`). Both `onchanges:` and `watch:` accept **either state IDs** (e.g. `nginx_site_conf`) **or target paths** (e.g. `/etc/nginx/conf.d/app.conf`).
 * **Async jobs, live streaming & JSON/NDJSON output:** `pepper` streams each minion's output as soon as it finishes (`--out text`, `--out json`, or `--out ndjson`). Pass `--async` to run in the background and query per-minion persisted results later with `pepper jobs list` / `pepper jobs lookup <jid>`. Application-level mTLS heartbeats (`heartbeat_seconds: 30`) evict stale NAT/firewall connections promptly for accurate `manage.status`.
 * **Large-fleet scalability & observability:** Minions reconnect using exponential backoff (`2s` → `60s`) with ±30% crypto-random jitter to avoid thundering-herd spikes. The Master supports an mtime-validated in-memory cache for `.pps`/pillar/`groups.yaml` (flushable via `SIGHUP`), configurable `max_concurrent_targets`, `max_pending_csrs`, `jobs_retention`, `LimitNOFILE=65536` in systemd, and an optional stdlib Prometheus `/metrics` endpoint (`metrics_addr: "127.0.0.1:9105"`).
-* **Master-driven Minion Self-Upgrade (`minion.upgrade`):** Stage matching release binaries in `releases_dir` (e.g. `/var/lib/pepper/releases/1.5.0/pepper-minion-linux-amd64` and optional `pepper-call-linux-amd64`), enable `allow_self_upgrade: true` on target minions, and run `pepper '*' minion.upgrade --batch 10%` (or enable `auto_upgrade_minions: true`). Upgrades stream in 256 KiB chunks over mTLS 1.3, verify SHA-256, run `<tmp> --version` as a pre-swap smoke test, back up the old binary to `.prev`, atomically swap via `rename`, and restart cleanly.
+* **Master-driven Minion Self-Upgrade (`minion.upgrade`):** Stage matching release binaries in `releases_dir` (e.g. `/var/lib/pepper/releases/1.5.1/pepper-minion-linux-amd64` and optional `pepper-call-linux-amd64`), enable `allow_self_upgrade: true` on target minions, and run `pepper '*' minion.upgrade --batch 10%` (or enable `auto_upgrade_minions: true`). Includes SHA-256 verification, `<tmp> --version` pre-swap smoke test, `.prev` backup, atomic `rename`, and an automatic post-swap rollback watchdog.
 
 > **State Concurrency & Queueing (`queue=True` / `--queue`):** By default, concurrent `state.apply` / `state.highstate` runs targeting the same Minion (from Master pushes or local `pepper-call` runs) fail fast to prevent conflicting package/file changes. Pass `queue=True` (or `--queue`) to wait in queue and execute automatically once the active state run finishes.
 >
@@ -224,43 +224,45 @@ Pepper can push verified `pepper-minion` (and optional companion `pepper-call`) 
 
 1. **Stage release binaries on the Master** under `releases_dir` (default `/var/lib/pepper/releases`):
 
-```text
-/var/lib/pepper/releases/1.5.0/
-├── pepper-minion-linux-amd64
-├── pepper-minion-linux-arm64
-├── pepper-call-linux-amd64      # optional: upgraded alongside pepper-minion
-└── pepper-call-linux-arm64      # optional
-```
+   ```text
+   /var/lib/pepper/releases/1.5.1/
+   ├── pepper-minion-linux-amd64
+   ├── pepper-minion-linux-arm64
+   ├── pepper-call-linux-amd64      # optional: upgraded alongside pepper-minion
+   └── pepper-call-linux-arm64      # optional
+   ```
 
 2. **Opt in on target Minions** by setting `allow_self_upgrade: true` in `/opt/pepper/pepper-minion.yaml` (disabled by default for safety). If you harden `pepper-minion.service` with `ProtectSystem=strict`, grant write access to the binary directory (e.g. `ReadWritePaths=/usr/local/bin`).
 3. **Audit and roll out** on demand, or enable automatic upgrades on connect:
 
-```bash
-# Preview which minions are outdated without transferring binaries
-pepper '*' minion.upgrade --test
+   ```bash
+   # Preview which minions are outdated without transferring binaries
+   pepper '*' minion.upgrade --test
 
-# Rolling upgrade in 10% waves
-pepper '*' minion.upgrade --batch 10%
+   # Rolling upgrade in 10% waves
+   pepper '*' minion.upgrade --batch 10%
 
-# Reinstall or target a specific staged version
-pepper 'web-01' minion.upgrade 1.5.0 --force
-```
+   # Reinstall or target a specific staged version
+   pepper 'web-01' minion.upgrade 1.5.1 --force
+   ```
 
 To upgrade mismatched minions automatically when they register, set `auto_upgrade_minions: true` and `max_concurrent_upgrades: 5` in `pepper-master.yaml`.
 
-**Safety pipeline on every upgrade:**
+**Safety pipeline & trust model:**
 * Streams in 256 KiB chunks over authenticated mTLS 1.3 into a temporary file on the same filesystem.
 * Verifies the **SHA-256** digest end-to-end before touching the live binary.
 * Executes `<tmp> --version` as a pre-swap smoke test to confirm executable integrity, architecture match, and expected version.
-* Backs up the running binary to `<exe>.prev`, performs an atomic `rename` swap, replies to the Master, and restarts cleanly (`systemd` `Restart=always` or `syscall.Exec`).
+* Writes a `<exe>.upgrade-pending` rollback sentinel, backs up the running binary to `<exe>.prev`, performs an atomic `rename` swap, replies to the Master, and restarts cleanly (`systemd` `Restart=always` or `syscall.Exec`).
+* **Automatic post-swap rollback:** On startup, if `<exe>.upgrade-pending` is present, the minion starts a health watchdog. Once it completes mTLS 1.3 registration with the Master, the sentinel is cleared. If registration fails for **60 seconds** or the binary crashes **3 consecutive times** on boot, it automatically restores `<exe>.prev` and restarts.
+* **Trust boundary (explicit design choice):** `minion.upgrade` inherits the Master's trust boundary (like any central orchestrator) — if the Master host or `releases_dir` is compromised, so are staged binaries. That is why `allow_self_upgrade` is strictly **opt-in (`false` by default)**: operators who prefer immutable OS packages and strict `ProtectSystem=strict` hardening never grant write access to `/usr/local/bin`.
 
-## Scalability, Caching & Observability
+## Scalability, Caching, Benchmarks & Observability
 
-Pepper is designed to scale cleanly to multi-thousand-node fleets without external brokers or runtimes:
+Pepper is designed with large fleets in mind — keeping per-connection overhead minimal without external brokers or runtimes:
 
 * **Anti-thundering-herd reconnects:** Minions reconnect using exponential backoff (`2s` → `60s`) with ±30% `crypto/rand` jitter so Master restarts do not synchronize TLS handshakes across the fleet.
 * **Live NDJSON streaming:** `pepper-master` streams each minion's result to `pepper` as soon as it finishes (`--out text`, `--out json`, or `--out ndjson`).
-* **Per-minion job cache:** Results are written incrementally under `<jobs_dir>/<jid>/meta.json` and `<jobs_dir>/<jid>/<minion_id>.json` (configurable `jobs_retention`, backward-compatible with legacy v1.4 flat files).
+* **Per-minion job cache:** Results are written incrementally under `<jobs_dir>/<jid>/meta.json` and `<jobs_dir>/<jid>/<minion_id>.json` without holding the global store lock during disk I/O (configurable `jobs_retention`, backward-compatible with legacy v1.4 flat files).
 * **Zero-transfer unchanged files & chunking:** `file.managed` runs a lightweight SHA-256 pre-check first (transferring 0 file bytes when unchanged) and automatically streams files larger than 256 KiB in verified chunks.
 * **Master cache & concurrency tuning:** `.pps`, `groups.yaml`, `pillar`, and state files are cached in memory with automatic `mtime`/size validation and can be flushed manually via `SIGHUP` (`kill -HUP <pid>`). Tune `max_concurrent_targets`, `max_pending_csrs`, and `LimitNOFILE=65536` (included in `contrib/systemd/pepper-master.service`) for large fleets.
 * **Prometheus `/metrics` endpoint:** Set `metrics_addr: "127.0.0.1:9105"` in `pepper-master.yaml` to expose stdlib Prometheus text metrics:
@@ -269,6 +271,24 @@ Pepper is designed to scale cleanly to multi-thousand-node fleets without extern
   * `pepper_commands_total`, `pepper_command_errors_total`, `pepper_command_duration_seconds_{sum,count}`
   * `pepper_file_hash_cache_hits_total`, `pepper_file_transfers_total`, `pepper_minion_upgrades_total`, `pepper_minion_upgrade_errors_total`
   * `pepper_cached_files`, `pepper_goroutines`, `pepper_mem_alloc_bytes`
+
+### Synthetic Scale Benchmark (1,000 mTLS 1.3 Minions)
+
+Reproducible single-host loopback benchmark (`cmd/master/scale_bench_test.go`) connecting **1,000 simulated Ed25519 mTLS 1.3 minions** to a live `pepper-master` listener and running full-fleet NDJSON-streamed `test.ping` sweeps with per-minion disk job persistence enabled:
+
+```bash
+PEPPER_SCALE_BENCH=1 go test -v -run TestScaleBenchmark ./cmd/master
+```
+
+| Metric (1,000 live Ed25519 mTLS 1.3 minions, loopback, 16-core `amd64`) | Measured Result |
+| :--- | :--- |
+| Ed25519 cert issuance (1,000 certs signed & stored) | `1.05s` |
+| Full mTLS 1.3 handshake + `REGISTER` (1,000 tunnels) | **`540ms`** (`1,850 conn/s`) |
+| Idle goroutines (Master + 1,000 simulated clients combined) | `2,003` (~1/minion on Master) |
+| Combined process `HeapAlloc` (Master + 1,000 clients idle) | **`28.45 MiB`** |
+| Full-fleet `test.ping '*'` (NDJSON stream + 1,000 job files persisted) | **`~805ms`** (`~1,240 minions/s`) |
+
+*(Synthetic loopback benchmark — real-world latency will vary with WAN RTT, disk I/O, and module workload, while Master-only RAM is lower than the combined test process figure above).*
 
 ## Grains (Host Facts)
 

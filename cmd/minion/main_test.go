@@ -19,6 +19,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -329,5 +330,126 @@ func TestMinionUpgradeManager(t *testing.T) {
 	prevBytes, err := os.ReadFile(fakeExe + ".prev")
 	if err != nil || string(prevBytes) != "old-binary-v1.4.0" {
 		t.Fatalf("expected .prev backup with old content, got err=%v data=%q", err, string(prevBytes))
+	}
+	if _, err := os.Stat(upgradeMarkerPath(fakeExe)); err != nil {
+		t.Fatalf("expected .upgrade-pending rollback sentinel to be written: %v", err)
+	}
+}
+
+func TestUpgradeRollbackWatchdog(t *testing.T) {
+	// Case 1: confirm() clears sentinel and does NOT roll back.
+	dir1 := t.TempDir()
+	exe1 := filepath.Join(dir1, "pepper-minion")
+	_ = os.WriteFile(exe1, []byte("new-v1.5.1"), 0755)
+	_ = os.WriteFile(exe1+".prev", []byte("old-v1.5.0"), 0755)
+	if err := writePendingUpgradeMarker(exe1, "1.5.0", "1.5.1"); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted1 := make(chan string, 1)
+	confirm1 := startUpgradeRollbackWatchdog(exe1, 2*time.Second, func(p string) {
+		restarted1 <- p
+	})
+	confirm1()
+	if _, err := os.Stat(upgradeMarkerPath(exe1)); !os.IsNotExist(err) {
+		t.Fatal("expected sentinel to be removed after confirm()")
+	}
+	got1, _ := os.ReadFile(exe1)
+	if string(got1) != "new-v1.5.1" {
+		t.Fatalf("expected upgraded binary to remain after confirm(), got %q", string(got1))
+	}
+
+	// Case 2: timeout fires without confirm() -> restores .prev and calls restartFn.
+	dir2 := t.TempDir()
+	exe2 := filepath.Join(dir2, "pepper-minion")
+	_ = os.WriteFile(exe2, []byte("broken-v1.5.1"), 0755)
+	_ = os.WriteFile(exe2+".prev", []byte("good-v1.5.0"), 0755)
+	if err := writePendingUpgradeMarker(exe2, "1.5.0", "1.5.1"); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted2 := make(chan string, 1)
+	_ = startUpgradeRollbackWatchdog(exe2, 1200*time.Millisecond, func(p string) {
+		restarted2 <- p
+	})
+
+	select {
+	case p := <-restarted2:
+		if p != exe2 {
+			t.Fatalf("expected restart for %s, got %s", exe2, p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for automatic rollback restart")
+	}
+	got2, _ := os.ReadFile(exe2)
+	if string(got2) != "good-v1.5.0" {
+		t.Fatalf("expected automatic rollback to restore good-v1.5.0, got %q", string(got2))
+	}
+	if _, err := os.Stat(upgradeMarkerPath(exe2)); !os.IsNotExist(err) {
+		t.Fatal("expected sentinel to be removed after rollback")
+	}
+
+	// Case 3: crash-loop (attempts > upgradeMaxBootAttempts) triggers immediate rollback.
+	dir3 := t.TempDir()
+	exe3 := filepath.Join(dir3, "pepper-minion")
+	_ = os.WriteFile(exe3, []byte("crashing-v1.5.1"), 0755)
+	_ = os.WriteFile(exe3+".prev", []byte("stable-v1.5.0"), 0755)
+	markerBytes, _ := json.Marshal(pendingUpgradeMarker{
+		FromVersion: "1.5.0",
+		ToVersion:   "1.5.1",
+		BackupPath:  exe3 + ".prev",
+		CreatedAt:   time.Now().UTC(),
+		Attempts:    upgradeMaxBootAttempts,
+	})
+	_ = os.WriteFile(upgradeMarkerPath(exe3), markerBytes, 0600)
+
+	restarted3 := false
+	_ = startUpgradeRollbackWatchdog(exe3, 60*time.Second, func(string) {
+		restarted3 = true
+	})
+	if !restarted3 {
+		t.Fatal("expected immediate rollback restart when boot attempts exceeded limit")
+	}
+	got3, _ := os.ReadFile(exe3)
+	if string(got3) != "stable-v1.5.0" {
+		t.Fatalf("expected crash-loop rollback to restore stable-v1.5.0, got %q", string(got3))
+	}
+}
+
+func TestLoadOrCreatePrivateKeyEd25519AndLegacyRSA(t *testing.T) {
+	// 1. Fresh key generation creates Ed25519 PKCS#8 key.
+	newPath := filepath.Join(t.TempDir(), "client.key")
+	signer, err := loadOrCreatePrivateKey(newPath)
+	if err != nil {
+		t.Fatalf("loadOrCreatePrivateKey(new): %v", err)
+	}
+	if _, ok := signer.(ed25519.PrivateKey); !ok {
+		t.Fatalf("expected new key to be ed25519.PrivateKey, got %T", signer)
+	}
+	// Reloading persisted Ed25519 key succeeds.
+	reloaded, err := loadOrCreatePrivateKey(newPath)
+	if err != nil {
+		t.Fatalf("loadOrCreatePrivateKey(reload): %v", err)
+	}
+	if _, ok := reloaded.(ed25519.PrivateKey); !ok {
+		t.Fatalf("expected reloaded key to be ed25519.PrivateKey, got %T", reloaded)
+	}
+
+	// 2. Existing legacy RSA PKCS#1 key continues to load seamlessly.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.key")
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})
+	if err := os.WriteFile(legacyPath, rsaPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacySigner, err := loadOrCreatePrivateKey(legacyPath)
+	if err != nil {
+		t.Fatalf("loadOrCreatePrivateKey(legacy RSA): %v", err)
+	}
+	if _, ok := legacySigner.(*rsa.PrivateKey); !ok {
+		t.Fatalf("expected legacy RSA key to load as *rsa.PrivateKey, got %T", legacySigner)
 	}
 }

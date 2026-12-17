@@ -80,11 +80,12 @@ type jobMetadata struct {
 
 // Store persists JobRecords on disk and caches metadata in memory.
 type Store struct {
-	mu      sync.RWMutex
-	dir     string
-	maxJobs int
-	persist bool
-	records map[string]*JobRecord
+	mu          sync.RWMutex
+	dir         string
+	maxJobs     int
+	persist     bool
+	records     map[string]*JobRecord
+	savedMinion map[string]map[string]bool
 }
 
 // NewStore creates a job Store backed by dir with the default retention limit.
@@ -99,9 +100,10 @@ func NewStoreWithRetention(dir string, maxJobs int) *Store {
 		maxJobs = DefaultMaxStoredJobs
 	}
 	s := &Store{
-		dir:     strings.TrimSpace(dir),
-		maxJobs: maxJobs,
-		records: make(map[string]*JobRecord),
+		dir:         strings.TrimSpace(dir),
+		maxJobs:     maxJobs,
+		records:     make(map[string]*JobRecord),
+		savedMinion: make(map[string]map[string]bool),
 	}
 	if s.dir == "" {
 		s.dir = DefaultJobsDir
@@ -201,20 +203,21 @@ func (s *Store) loadExisting() {
 // Create inserts a new JobRecord and persists its metadata to disk.
 func (s *Store) Create(rec JobRecord) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	cp := rec
 	s.records[cp.JID] = &cp
+	s.savedMinion[cp.JID] = make(map[string]bool)
 	s.saveMetaLocked(&cp)
 	s.pruneLocked()
+	s.mu.Unlock()
 }
 
 // RecordResult persists a single minion's CommandResponse incrementally under
-// <jobs_dir>/<jid>/<minion_id>.json and appends/updates it in memory.
+// <jobs_dir>/<jid>/<minion_id>.json without holding the store mutex during disk I/O.
 func (s *Store) RecordResult(jid string, res protocol.CommandResponse) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	rec, ok := s.records[jid]
 	if !ok {
+		s.mu.Unlock()
 		return
 	}
 	replaced := false
@@ -228,16 +231,26 @@ func (s *Store) RecordResult(jid string, res protocol.CommandResponse) {
 	if !replaced {
 		rec.Results = append(rec.Results, res)
 	}
-	s.saveMinionResultLocked(jid, res)
+	if s.savedMinion[jid] == nil {
+		s.savedMinion[jid] = make(map[string]bool)
+	}
+	s.savedMinion[jid][res.MinionID] = true
+	persist := s.persist
+	dir := s.dir
+	s.mu.Unlock()
+
+	if persist {
+		saveMinionResultFile(dir, jid, res)
+	}
 }
 
 // Complete marks a job as completed (or failed if any minion returned an error),
-// persists all minion results to individual per-minion files, and updates meta.json.
+// persists any minion results not already written via RecordResult, and updates meta.json.
 func (s *Store) Complete(jid string, results []protocol.CommandResponse) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	rec, ok := s.records[jid]
 	if !ok {
+		s.mu.Unlock()
 		return
 	}
 	now := time.Now().UTC()
@@ -245,13 +258,27 @@ func (s *Store) Complete(jid string, results []protocol.CommandResponse) {
 	rec.Results = make([]protocol.CommandResponse, len(results))
 	copy(rec.Results, results)
 	rec.Status = "completed"
+	saved := s.savedMinion[jid]
+	var missing []protocol.CommandResponse
 	for _, r := range results {
 		if r.Error != "" {
 			rec.Status = "failed"
 		}
-		s.saveMinionResultLocked(jid, r)
+		if saved == nil || !saved[r.MinionID] {
+			missing = append(missing, r)
+		}
 	}
+	delete(s.savedMinion, jid)
+	persist := s.persist
+	dir := s.dir
 	s.saveMetaLocked(rec)
+	s.mu.Unlock()
+
+	if persist {
+		for _, r := range missing {
+			saveMinionResultFile(dir, jid, r)
+		}
+	}
 }
 
 // ActiveCount returns the number of jobs currently in the "running" state.
@@ -390,13 +417,9 @@ func (s *Store) saveMetaLocked(rec *JobRecord) {
 	writeAtomicJSON(jobDir, filepath.Join(jobDir, "meta.json"), data)
 }
 
-// saveMinionResultLocked writes a single minion's result to <jobs_dir>/<jid>/<minion_id>.json.
-// Caller must hold s.mu.
-func (s *Store) saveMinionResultLocked(jid string, res protocol.CommandResponse) {
-	if !s.persist {
-		return
-	}
-	jobDir := filepath.Join(s.dir, jid)
+// saveMinionResultFile writes a single minion's result to <dir>/<jid>/<minion_id>.json.
+func saveMinionResultFile(dir, jid string, res protocol.CommandResponse) {
+	jobDir := filepath.Join(dir, jid)
 	if err := os.MkdirAll(jobDir, 0750); err != nil {
 		return
 	}
@@ -425,6 +448,7 @@ func (s *Store) pruneLocked() {
 	})
 	for _, old := range all[s.maxJobs:] {
 		delete(s.records, old.JID)
+		delete(s.savedMinion, old.JID)
 		if s.persist {
 			_ = os.RemoveAll(filepath.Join(s.dir, old.JID))
 			_ = os.Remove(filepath.Join(s.dir, old.JID+".json"))

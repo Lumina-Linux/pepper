@@ -21,10 +21,17 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -353,7 +360,7 @@ func TestDispatchFileManagedSHA256SkipAndChunkedTransfer(t *testing.T) {
 
 func TestMasterDrivenMinionUpgradeEndToEnd(t *testing.T) {
 	releasesDir := t.TempDir()
-	verDir := filepath.Join(releasesDir, "1.5.0")
+	verDir := filepath.Join(releasesDir, Version)
 	if err := os.MkdirAll(verDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -422,8 +429,8 @@ func TestMasterDrivenMinionUpgradeEndToEnd(t *testing.T) {
 				if gotSHA != receivedExpectedSHA {
 					resp.Error = "sha256 mismatch"
 				} else {
-					resp.Output = "Upgraded pepper-minion from v1.4.0 to v1.5.0; restarting daemon..."
-					resp.Changes = map[string]string{"pepper-minion": "v1.4.0 -> v1.5.0"}
+					resp.Output = "Upgraded pepper-minion from v1.4.0 to v" + Version + "; restarting daemon..."
+					resp.Changes = map[string]string{"pepper-minion": "v1.4.0 -> v" + Version}
 				}
 			}
 
@@ -459,7 +466,7 @@ func TestMasterDrivenMinionUpgradeEndToEnd(t *testing.T) {
 
 	// 2. Real upgrade streams multi-chunk payload and verifies SHA256 end-to-end.
 	realResp := executeMinionUpgrade(cfg, sess, protocol.CommandRequest{Target: "upgrade-node", Function: "minion.upgrade"}, false)
-	if realResp.Error != "" || realResp.Changes["pepper-minion"] != "v1.4.0 -> v1.5.0" {
+	if realResp.Error != "" || realResp.Changes["pepper-minion"] != "v1.4.0 -> v"+Version {
 		t.Fatalf("expected successful upgrade, got: %+v", realResp)
 	}
 	if receivedChunks < 2 || receivedExpectedSHA != wantSHA || !bytes.Equal(receivedBuf.Bytes(), fakeBinary) {
@@ -467,9 +474,62 @@ func TestMasterDrivenMinionUpgradeEndToEnd(t *testing.T) {
 	}
 
 	// 3. Up-to-date minion reports no upgrade needed.
-	sess.SetGrains(map[string]any{"pepper_version": "1.5.0", "kernel": "Linux", "arch": "amd64"})
+	sess.SetGrains(map[string]any{"pepper_version": Version, "kernel": "Linux", "arch": "amd64"})
 	upToDateResp := executeMinionUpgrade(cfg, sess, protocol.CommandRequest{Target: "upgrade-node", Function: "minion.upgrade"}, false)
 	if upToDateResp.Error != "" || !strings.Contains(upToDateResp.Output, "already running") {
 		t.Fatalf("expected already running response, got: %+v", upToDateResp)
+	}
+}
+
+func TestSetupMasterPKIEd25519AndLegacyRSA(t *testing.T) {
+	// 1. Fresh PKI uses Ed25519 for Root CA and server cert.
+	certDir := t.TempDir()
+	cfg := MasterConfig{MasterHost: "127.0.0.1", CertDir: certDir}
+	if err := setupMasterPKI(cfg); err != nil {
+		t.Fatalf("setupMasterPKI: %v", err)
+	}
+	caCert, caKey, err := loadCA(certDir)
+	if err != nil {
+		t.Fatalf("loadCA(ed25519): %v", err)
+	}
+	if _, ok := caKey.(ed25519.PrivateKey); !ok {
+		t.Fatalf("expected fresh CA key to be ed25519.PrivateKey, got %T", caKey)
+	}
+	if _, ok := caCert.PublicKey.(ed25519.PublicKey); !ok {
+		t.Fatalf("expected fresh CA cert public key to be ed25519.PublicKey, got %T", caCert.PublicKey)
+	}
+
+	// 2. Existing legacy RSA Root CA still loads and signs new Ed25519 server certs seamlessly.
+	legacyDir := t.TempDir()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Legacy RSA CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, &caTmpl, &caTmpl, &rsaKey.PublicKey, rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(legacyDir, "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0644)
+	_ = os.WriteFile(filepath.Join(legacyDir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}), 0600)
+
+	legacyCfg := MasterConfig{MasterHost: "127.0.0.1", CertDir: legacyDir}
+	if err := setupMasterPKI(legacyCfg); err != nil {
+		t.Fatalf("setupMasterPKI with legacy RSA CA failed: %v", err)
+	}
+	_, loadedRSA, err := loadCA(legacyDir)
+	if err != nil {
+		t.Fatalf("loadCA(legacy RSA): %v", err)
+	}
+	if _, ok := loadedRSA.(*rsa.PrivateKey); !ok {
+		t.Fatalf("expected legacy RSA CA key to remain *rsa.PrivateKey, got %T", loadedRSA)
 	}
 }

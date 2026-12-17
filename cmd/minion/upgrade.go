@@ -24,8 +24,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"hash"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,7 +40,180 @@ import (
 	"pepper/internal/protocol"
 )
 
-const upgradeSessionTTL = 30 * time.Minute
+const (
+	upgradeSessionTTL      = 30 * time.Minute
+	upgradeRollbackTimeout = 60 * time.Second
+	upgradeMaxBootAttempts = 3
+)
+
+// pendingUpgradeMarker is written alongside the minion executable right before an
+// atomic upgrade swap so the newly launched binary can automatically roll back to
+// its .prev backup if it fails to register with the Master over mTLS 1.3.
+type pendingUpgradeMarker struct {
+	FromVersion string    `json:"from_version"`
+	ToVersion   string    `json:"to_version"`
+	BackupPath  string    `json:"backup_path"`
+	CreatedAt   time.Time `json:"created_at"`
+	Attempts    int       `json:"attempts"`
+}
+
+// upgradeMarkerPath returns the sentinel file path paired with exePath.
+func upgradeMarkerPath(exePath string) string {
+	return exePath + ".upgrade-pending"
+}
+
+// writePendingUpgradeMarker persists the pre-swap rollback marker for exePath.
+func writePendingUpgradeMarker(exePath, fromVer, toVer string) error {
+	m := pendingUpgradeMarker{
+		FromVersion: fromVer,
+		ToVersion:   toVer,
+		BackupPath:  exePath + ".prev",
+		CreatedAt:   time.Now().UTC(),
+		Attempts:    0,
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(upgradeMarkerPath(exePath), data, 0600)
+}
+
+// readPendingUpgradeMarker loads the rollback sentinel for exePath if present.
+func readPendingUpgradeMarker(exePath string) (*pendingUpgradeMarker, error) {
+	data, err := os.ReadFile(upgradeMarkerPath(exePath))
+	if err != nil {
+		return nil, err
+	}
+	var m pendingUpgradeMarker
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// confirmPendingUpgrade deletes the rollback sentinel once the upgraded binary
+// successfully completes an mTLS 1.3 registration with the Master.
+func confirmPendingUpgrade(exePath string) {
+	markerPath := upgradeMarkerPath(exePath)
+	if _, err := os.Stat(markerPath); err != nil {
+		return
+	}
+	if err := os.Remove(markerPath); err == nil {
+		slog.Info("post-upgrade mTLS health check passed; cleared rollback sentinel", "exe", exePath)
+	}
+}
+
+// rollbackPendingUpgrade restores the .prev backup over exePath and removes the
+// pending marker so the minion does not loop indefinitely.
+func rollbackPendingUpgrade(exePath string, marker *pendingUpgradeMarker) error {
+	backupPath := marker.BackupPath
+	if backupPath == "" {
+		backupPath = exePath + ".prev"
+	}
+	if _, err := os.Stat(backupPath); err != nil {
+		_ = os.Remove(upgradeMarkerPath(exePath))
+		return fmt.Errorf("rollback backup %s not found: %w", backupPath, err)
+	}
+	// Copy backup to a temp file in the same directory and atomically swap it back
+	// so the restore is crash-safe and works identically on Unix and Windows.
+	dir := filepath.Dir(exePath)
+	tmp, err := os.CreateTemp(dir, ".pepper-rollback-*")
+	if err != nil {
+		return fmt.Errorf("failed to create rollback temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	backupBytes, err := os.ReadFile(backupPath)
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to read rollback backup %s: %w", backupPath, err)
+	}
+	if _, err := tmp.Write(backupBytes); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = tmp.Chmod(0755)
+	_ = tmp.Sync()
+	_ = tmp.Close()
+
+	// Remove marker before swapping so the restored binary boots cleanly.
+	_ = os.Remove(upgradeMarkerPath(exePath))
+
+	if err := atomicReplaceBinary(tmpPath, exePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to restore previous binary %s: %w", exePath, err)
+	}
+	slog.Error("post-upgrade health check failed; automatically rolled back to previous binary",
+		"exe", exePath, "from_version", marker.ToVersion, "restored_version", marker.FromVersion)
+	return nil
+}
+
+// startUpgradeRollbackWatchdog checks for an active .upgrade-pending sentinel on
+// startup. If the upgraded binary has already crashed upgradeMaxBootAttempts times
+// or fails to complete an mTLS registration within timeout, it automatically restores
+// the .prev backup and invokes restartFn. Returns a confirm() function to call upon
+// successful Master registration.
+func startUpgradeRollbackWatchdog(exePath string, timeout time.Duration, restartFn func(string)) func() {
+	marker, err := readPendingUpgradeMarker(exePath)
+	if err != nil {
+		return func() {}
+	}
+
+	marker.Attempts++
+	if updated, mErr := json.MarshalIndent(marker, "", "  "); mErr == nil {
+		_ = os.WriteFile(upgradeMarkerPath(exePath), updated, 0600)
+	}
+
+	// Immediate rollback if repeated crash-restarts exceeded max attempts or deadline already elapsed.
+	if marker.Attempts > upgradeMaxBootAttempts || (!marker.CreatedAt.IsZero() && time.Since(marker.CreatedAt) >= timeout) {
+		slog.Warn("upgraded binary exceeded boot attempts or rollback deadline; rolling back immediately",
+			"attempts", marker.Attempts, "to_version", marker.ToVersion)
+		if rErr := rollbackPendingUpgrade(exePath, marker); rErr != nil {
+			slog.Error("automatic rollback failed", "err", rErr)
+			return func() {}
+		}
+		restartFn(exePath)
+		return func() {}
+	}
+
+	confirmed := make(chan struct{})
+	var confirmOnce sync.Once
+	confirm := func() {
+		confirmOnce.Do(func() {
+			close(confirmed)
+			confirmPendingUpgrade(exePath)
+		})
+	}
+
+	remaining := timeout
+	if !marker.CreatedAt.IsZero() {
+		if r := timeout - time.Since(marker.CreatedAt); r < remaining {
+			remaining = r
+		}
+	}
+	if remaining < time.Second {
+		remaining = time.Second
+	}
+
+	slog.Info("post-upgrade rollback watchdog active", "timeout", remaining.Round(time.Second), "target_version", marker.ToVersion, "attempt", marker.Attempts)
+	go func() {
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-confirmed:
+			return
+		case <-timer.C:
+			if rErr := rollbackPendingUpgrade(exePath, marker); rErr != nil {
+				slog.Error("automatic rollback failed after timeout", "err", rErr)
+				return
+			}
+			restartFn(exePath)
+		}
+	}()
+
+	return confirm
+}
 
 // stagedBinaryUpgrade tracks an active chunked binary upload on the minion,
 // accumulating chunks into a temporary executable and computing a running SHA256 digest.
@@ -316,7 +491,16 @@ func (u *upgradeManager) handleUpgradeRequest(minionID string, allowSelfUpgrade 
 			}, nil
 		}
 
+		if st.binary == "pepper-minion" {
+			if err := writePendingUpgradeMarker(st.targetPath, currentVersion, st.targetVersion); err != nil {
+				slog.Warn("failed to write post-upgrade rollback sentinel", "err", err)
+			}
+		}
+
 		if err := atomicReplaceBinary(st.tmpPath, st.targetPath); err != nil {
+			if st.binary == "pepper-minion" {
+				_ = os.Remove(upgradeMarkerPath(st.targetPath))
+			}
 			return protocol.CommandResponse{MinionID: minionID, Error: err.Error()}, nil
 		}
 		cleanup = false

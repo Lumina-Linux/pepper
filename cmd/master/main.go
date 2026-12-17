@@ -68,7 +68,7 @@ import (
 	"pepper/internal/targeting"
 )
 
-var Version = "1.5.0"
+var Version = "1.5.1"
 
 const (
 	configPath        = "pepper-master.yaml"
@@ -568,8 +568,41 @@ func publicKeysEqual(a, b any) bool {
 	return ka.Equal(b)
 }
 
-// loadCA loads the Master's Root CA certificate and RSA private key from certDir.
-func loadCA(certDir string) (*x509.Certificate, *rsa.PrivateKey, error) {
+// parsePrivateKeyPEM decodes a PEM-encoded Ed25519/ECDSA/RSA private key
+// (PKCS#8 preferred, with PKCS#1 RSA and SEC1 EC fallbacks for backward compatibility).
+func parsePrivateKeyPEM(keyBytes []byte) (crypto.Signer, error) {
+	block, _ := pem.Decode(keyBytes)
+	if block == nil {
+		return nil, fmt.Errorf("invalid PEM private key")
+	}
+	if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		signer, ok := key.(crypto.Signer)
+		if !ok {
+			return nil, fmt.Errorf("parsed PKCS#8 private key does not implement crypto.Signer")
+		}
+		return signer, nil
+	}
+	if rsaKey, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return rsaKey, nil
+	}
+	if ecKey, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+		return ecKey, nil
+	}
+	return nil, fmt.Errorf("unsupported or corrupt private key format")
+}
+
+// marshalEd25519KeyPEM encodes an Ed25519 private key in PKCS#8 PEM format.
+func marshalEd25519KeyPEM(priv ed25519.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+// loadCA loads the Master's Root CA certificate and private key (Ed25519, ECDSA,
+// or legacy RSA) from certDir.
+func loadCA(certDir string) (*x509.Certificate, crypto.Signer, error) {
 	caCertBytes, err := os.ReadFile(filepath.Join(certDir, "ca.crt"))
 	if err != nil {
 		return nil, nil, err
@@ -579,11 +612,7 @@ func loadCA(certDir string) (*x509.Certificate, *rsa.PrivateKey, error) {
 		return nil, nil, err
 	}
 
-	blockCAKey, _ := pem.Decode(caKeyBytes)
-	if blockCAKey == nil {
-		return nil, nil, fmt.Errorf("invalid PEM in ca.key")
-	}
-	caPrivKey, err := x509.ParsePKCS1PrivateKey(blockCAKey.Bytes)
+	caPrivKey, err := parsePrivateKeyPEM(caKeyBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse ca.key: %w", err)
 	}
@@ -897,10 +926,9 @@ func loadNodegroups(cfg MasterConfig) map[string][]string {
 	return merged
 }
 
-// resolveGroupsForMinion computes authoritative group membership on the Master
-// using exact ID matches or glob patterns (e.g. "web-*").
-func resolveGroupsForMinion(cfg MasterConfig, minionID string) []string {
-	nodegroups := loadNodegroups(cfg)
+// matchGroupsForMinion computes authoritative group membership from an already-loaded
+// nodegroups map using exact ID matches or glob patterns (e.g. "web-*").
+func matchGroupsForMinion(nodegroups map[string][]string, minionID string) []string {
 	if len(nodegroups) == 0 {
 		return nil
 	}
@@ -925,6 +953,12 @@ func resolveGroupsForMinion(cfg MasterConfig, minionID string) []string {
 
 	sort.Strings(matched)
 	return matched
+}
+
+// resolveGroupsForMinion computes authoritative group membership on the Master
+// using exact ID matches or glob patterns (e.g. "web-*").
+func resolveGroupsForMinion(cfg MasterConfig, minionID string) []string {
+	return matchGroupsForMinion(loadNodegroups(cfg), minionID)
 }
 
 // deepMergeMaps recursively merges keys from src into dst, overwriting scalar
@@ -1635,16 +1669,17 @@ func handleCLICommand(cliConn net.Conn, cfg MasterConfig) {
 		groups  []string
 	}
 
+	// Validate expression syntax even if no minions are connected, and load nodegroups once per command.
+	nodegroups := loadNodegroups(cfg)
 	minionsMutex.Lock()
 	var targets []targetEntry
 	var matchErr error
 
-	// Validate expression syntax even if no minions are connected.
 	if _, err := targeting.Match(req.Target, targeting.MinionView{ID: "_syntax_check"}); err != nil {
 		matchErr = err
 	} else {
 		for id, session := range connectedMinions {
-			groups := resolveGroupsForMinion(cfg, id)
+			groups := matchGroupsForMinion(nodegroups, id)
 			matched, err := targeting.Match(req.Target, targeting.MinionView{
 				ID:     id,
 				Groups: groups,
@@ -2303,8 +2338,9 @@ func loadMasterConfig(path string) (MasterConfig, error) {
 	return cfg, nil
 }
 
-// setupMasterPKI initializes the certificate directories, creates a 4096-bit Root CA
-// if none exists, and issues the Master's server certificate if missing.
+// setupMasterPKI initializes the certificate directories, creates an Ed25519 Root CA
+// if none exists (preserving any existing Ed25519/ECDSA/RSA CA), and issues an Ed25519
+// server certificate if missing or expiring within certRenewWindow.
 func setupMasterPKI(cfg MasterConfig) error {
 	if err := os.MkdirAll(cfg.CertDir, 0700); err != nil {
 		return err
@@ -2323,7 +2359,7 @@ func setupMasterPKI(cfg MasterConfig) error {
 
 	// 1. Ensure Root CA exists — NEVER regenerate CA if it already exists!
 	var caCert *x509.Certificate
-	var caPrivKey *rsa.PrivateKey
+	var caPrivKey crypto.Signer
 
 	_, errCACert := os.Stat(caCertPath)
 	_, errCAKey := os.Stat(caKeyPath)
@@ -2335,11 +2371,11 @@ func setupMasterPKI(cfg MasterConfig) error {
 			return fmt.Errorf("failed to load existing Root CA: %w", err)
 		}
 	} else {
-		var err error
-		caPrivKey, err = rsa.GenerateKey(rand.Reader, 4096)
+		caPubKey, newCAPrivKey, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return err
 		}
+		caPrivKey = newCAPrivKey
 		serial, err := randomSerialNumber()
 		if err != nil {
 			return err
@@ -2355,7 +2391,7 @@ func setupMasterPKI(cfg MasterConfig) error {
 			BasicConstraintsValid: true,
 		}
 
-		caBytes, err := x509.CreateCertificate(rand.Reader, &caTemplate, &caTemplate, &caPrivKey.PublicKey, caPrivKey)
+		caBytes, err := x509.CreateCertificate(rand.Reader, &caTemplate, &caTemplate, caPubKey, caPrivKey)
 		if err != nil {
 			return err
 		}
@@ -2364,10 +2400,14 @@ func setupMasterPKI(cfg MasterConfig) error {
 			return err
 		}
 
+		caKeyPEM, err := marshalEd25519KeyPEM(newCAPrivKey)
+		if err != nil {
+			return fmt.Errorf("failed to marshal ca.key: %w", err)
+		}
 		if err := os.WriteFile(caCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caBytes}), 0644); err != nil {
 			return fmt.Errorf("failed to write ca.crt: %w", err)
 		}
-		if err := os.WriteFile(caKeyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(caPrivKey)}), 0600); err != nil {
+		if err := os.WriteFile(caKeyPath, caKeyPEM, 0600); err != nil {
 			return fmt.Errorf("failed to write ca.key: %w", err)
 		}
 	}
@@ -2391,7 +2431,7 @@ func setupMasterPKI(cfg MasterConfig) error {
 		}
 	}
 
-	serverPrivKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	serverPubKey, serverPrivKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -2424,21 +2464,25 @@ func setupMasterPKI(cfg MasterConfig) error {
 		Subject:      pkix.Name{CommonName: "pepper-master"},
 		NotBefore:    time.Now().Add(-5 * time.Minute),
 		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     dnsNames,
 		IPAddresses:  ipAddrs,
 	}
 
-	serverBytes, err := x509.CreateCertificate(rand.Reader, &serverTemplate, caCert, &serverPrivKey.PublicKey, caPrivKey)
+	serverBytes, err := x509.CreateCertificate(rand.Reader, &serverTemplate, caCert, serverPubKey, caPrivKey)
 	if err != nil {
 		return err
 	}
 
+	serverKeyPEM, err := marshalEd25519KeyPEM(serverPrivKey)
+	if err != nil {
+		return fmt.Errorf("failed to marshal server.key: %w", err)
+	}
 	if err := os.WriteFile(serverCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverBytes}), 0644); err != nil {
 		return fmt.Errorf("failed to write server.crt: %w", err)
 	}
-	if err := os.WriteFile(serverKeyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(serverPrivKey)}), 0600); err != nil {
+	if err := os.WriteFile(serverKeyPath, serverKeyPEM, 0600); err != nil {
 		return fmt.Errorf("failed to write server.key: %w", err)
 	}
 	return nil
